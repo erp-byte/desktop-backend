@@ -274,12 +274,7 @@ async def list_pos(
         offset = (page - 1) * page_size
         # bind LIMIT/OFFSET as the next two params
         rows = await conn.fetch(
-            f"""
-            SELECT * FROM po_header
-             WHERE {where_sql}
-             ORDER BY {sort_col} {sort_dir} NULLS LAST, transaction_no
-             LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
-            """,
+            po_query.list_page_sql(where_sql, sort_col, sort_dir, len(params)),
             *params, page_size, offset,
         )
 
@@ -385,8 +380,9 @@ async def get_receipt_summary(
     Received weight = SUM(po_box.net_weight); received count = SUM(po_box.count)
     or, when box counts are absent, the number of boxes. A line is "matched" when
     it is short on neither dimension; the PO is "completed" when it has ≥1 box and
-    every line matches. Uses the SAME rule as po_query._FULLY_RECEIVED_PREDICATE
-    (the section filter), so a PO in the Completed section reports completed=true.
+    every line matches. The rule is services/receipt_match.py, which also sets
+    the stored po_header.status the Completed section filters on
+    (po_query._COMPLETE_PREDICATE), so a PO there reports completed=true.
     """
     header = await _fetch_header(request, transaction_no, include_deleted, user)
 

@@ -16,8 +16,10 @@ import pytest
 
 from app.modules.purchase.services.po_commit import _HEADER_COLUMNS
 from app.modules.purchase.services.po_query import (
+    _COMPUTED_SORT_COLUMNS,
     _EQUALITY_FIELDS,
     _SORTABLE_COLUMNS,
+    list_page_sql,
 )
 
 DB_DIR = Path(__file__).resolve().parents[2] / "app" / "db"
@@ -64,6 +66,13 @@ def test_list_filters_only_on_columns_that_exist(column, columns):
     assert column in columns, f"po_query filters on po_header.{column}, which is not defined"
 
 
-@pytest.mark.parametrize("column", sorted(_SORTABLE_COLUMNS))
+@pytest.mark.parametrize("column", sorted(_SORTABLE_COLUMNS - _COMPUTED_SORT_COLUMNS))
 def test_sort_keys_all_exist(column, columns):
     assert column in columns, f"po_query sorts on po_header.{column}, which is not defined"
+
+
+@pytest.mark.parametrize("column", sorted(_COMPUTED_SORT_COLUMNS))
+def test_computed_sort_keys_are_selected_by_the_list(column, columns):
+    assert column in _SORTABLE_COLUMNS
+    assert column not in columns, f"{column} is a po_header column now; drop it from _COMPUTED_SORT_COLUMNS"
+    assert f"AS {column}" in list_page_sql("TRUE", column, "DESC", 0)

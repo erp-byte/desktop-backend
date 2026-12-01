@@ -70,6 +70,22 @@ def test_more_than_ordered_is_extra_received():
     assert receiving_status([line(po_weight=50, pack_count=50, received_weight=60, boxes=3)]) == "extra received"
 
 
+def test_more_than_ordered_with_every_line_in_is_extra_received():
+    assert receiving_status([
+        line(po_weight=50, pack_count=50, received_weight=60, boxes=3, n=1),
+        line(po_weight=10, pack_count=10, received_weight=10, boxes=1, n=2),
+    ]) == "extra received"
+
+
+def test_extra_on_one_line_with_another_still_due_is_partially_received():
+    """More weight than ordered in total, but line 2 has not arrived: the whole
+    order is not in, so the PO stays out of Material In's Completed section."""
+    assert receiving_status([
+        line(po_weight=50, pack_count=50, received_weight=80, boxes=4, n=1),
+        line(po_weight=10, pack_count=10, received_weight=0, boxes=0, n=2),
+    ]) == "partially received"
+
+
 def test_no_ordered_weight_is_never_extra():
     assert receiving_status([line(po_weight=None, pack_count=10, received_weight=30, boxes=10)]) == "fully received"
 

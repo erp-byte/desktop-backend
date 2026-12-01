@@ -149,6 +149,11 @@ class PoListItem(BaseModel):
     vendor_supplier_name: str | None = None
     consignee_address: str | None = None
     consignee_site: str | None = None     # plant the address is for: W202, A185, A68
+    # Receiving status (services/receipt_match.py): pending, partially received,
+    # fully received or extra received. Material In tags each row with it.
+    status: str | None = None
+    # When the PO's last box was entered; None while none is.
+    last_received_at: str | None = None
     supplier_id: str | None = None
     gross_total: float | None = None
     total_amount: float | None = None

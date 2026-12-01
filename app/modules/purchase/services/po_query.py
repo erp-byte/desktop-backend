@@ -62,12 +62,17 @@ _ILIKE_FIELDS: dict[str, str] = {
     "consignee_address_contains": "consignee_address",
 }
 
+# Sort keys list_page_sql adds to each row, not po_header columns:
+# last_received_at, when the PO's last box was entered (Material In's Completed
+# section lists the latest received first).
+_COMPUTED_SORT_COLUMNS: frozenset[str] = frozenset({"last_received_at"})
+
 _SORTABLE_COLUMNS: frozenset[str] = frozenset({
     "po_date", "po_number", "vendor_supplier_name", "supplier_id",
     "gross_total", "total_amount", "transaction_no", "created_at",
     # Also-projected columns the PO list UI now offers as sort keys.
     "voucher_type", "order_reference_no", "entity", "consignee_address",
-})
+}) | _COMPUTED_SORT_COLUMNS
 
 # "Fully received" tolerance — received net weight must reach at least this
 # fraction of the ordered po_weight to count as matched (1% shortfall allowed for
@@ -75,12 +80,23 @@ _SORTABLE_COLUMNS: frozenset[str] = frozenset({
 # receipt-summary endpoint apply the exact same rule.
 _WEIGHT_MATCH_FACTOR = 0.99
 
-# A transaction is "received" (→ the Material In "Completed" section) as soon as
-# the Stores team enters ANY box for it — the dashboard moves it there on the
-# first box change. How much was received (partially vs extra) is a status label
-# on po_header, refreshed on every box change (router._refresh_receiving_status).
+# A PO is complete (→ the Material In "Completed" section) once the whole order
+# is in: po_header.status reads fully or extra received, both of which need every
+# line matched (services/receipt_match.py). Until then it stays in its Site /
+# Pending section, tagged partially received. The status is refreshed on every
+# box change (router._refresh_receiving_status) and the row's tag is that same
+# status, so the section and the tag agree. A status claiming receipt with no box
+# behind it does not count.
 _RECEIVED_PREDICATE = (
     "EXISTS (SELECT 1 FROM po_box b WHERE b.transaction_no = po_header.transaction_no)"
+)
+_COMPLETE_PREDICATE = (
+    "po_header.status IN ('fully received', 'extra received') AND " + _RECEIVED_PREDICATE
+)
+
+# When the PO's last box was entered; NULL while none is.
+_LAST_RECEIVED_SQL = (
+    "(SELECT MAX(b.created_at) FROM po_box b WHERE b.transaction_no = po_header.transaction_no)"
 )
 
 _VALID_SECTIONS: frozenset[str] = frozenset({"site", "today", "pending", "completed"})
@@ -201,11 +217,12 @@ def build_where(
             _add(f"{f} <= ${{i}}", hi)
 
     # Material In dashboard section partition, by consignee site:
-    #   site      — no box received yet AND the consignee address is for one of
-    #               the `site` filter's sites (consignee_site.py reads the plant
-    #               code off the start of the address)
-    #   pending   — no box received yet AND, when `site` is given, not for those
-    #   completed — any box received (partially/extra), whatever the site
+    #   site      — not complete yet (nothing or only part received) AND the
+    #               consignee address is for one of the `site` filter's sites
+    #               (consignee_site.py reads the plant code off the start of the
+    #               address)
+    #   pending   — not complete yet AND, when `site` is given, not for those
+    #   completed — the whole order received (_COMPLETE_PREDICATE), whatever the site
     # The older client partitions by date instead: `today` is po_date = its
     # `today_date`, whatever the receipt state, and pending / completed leave
     # that day out when `today_date` is sent. Either way the sections are
@@ -227,7 +244,7 @@ def build_where(
                 _add(site_match, sites)
             else:
                 conditions.append("FALSE")
-            conditions.append(f"NOT ({_RECEIVED_PREDICATE})")
+            conditions.append(f"NOT ({_COMPLETE_PREDICATE})")
         elif section == "today":
             if today is not None:
                 _add("po_date = ${i}", today)
@@ -239,9 +256,9 @@ def build_where(
             if section == "pending" and sites:
                 _add(f"NOT {site_match}", sites)
             conditions.append(
-                f"({_RECEIVED_PREDICATE})"
+                f"({_COMPLETE_PREDICATE})"
                 if section == "completed"
-                else f"NOT ({_RECEIVED_PREDICATE})"
+                else f"NOT ({_COMPLETE_PREDICATE})"
             )
 
     # Visibility
@@ -264,6 +281,20 @@ def build_where(
 
     where_sql = " AND ".join(conditions) if conditions else "TRUE"
     return where_sql, params
+
+
+def list_page_sql(where_sql: str, sort_col: str, sort_dir: str, n_params: int) -> str:
+    """One page of GET /api/v1/po: each header row plus when its last box was
+    entered (last_received_at). sort_col and sort_dir come from parse_sort's
+    allowlist, never from the request as given; LIMIT and OFFSET are the two
+    parameters after build_where's n_params."""
+    return f"""
+        SELECT po_header.*, {_LAST_RECEIVED_SQL} AS last_received_at
+          FROM po_header
+         WHERE {where_sql}
+         ORDER BY {sort_col} {sort_dir} NULLS LAST, transaction_no
+         LIMIT ${n_params + 1} OFFSET ${n_params + 2}
+    """
 
 
 def to_iso_date(v: Any) -> str | None:
@@ -312,6 +343,8 @@ def header_row_to_listitem(row) -> dict:
         if "consignee_address" in row.keys() else None,
         "supplier_id": row["supplier_id"] if "supplier_id" in row.keys() else None,
         "status": row["status"] if "status" in row.keys() else None,
+        "last_received_at": to_iso_ts(row["last_received_at"])
+        if "last_received_at" in row.keys() else None,
         "gross_total": _f(row["gross_total"]),
         "total_amount": _f(row["total_amount"]),
         "sgst_amount": _f(row["sgst_amount"]),

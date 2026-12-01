@@ -14,9 +14,13 @@ A line is matched when what arrived covers what was ordered:
 
 A PO's receiving status:
   pending            -- no box yet
-  extra received     -- more net weight than the ordered weight, in total
+  extra received     -- every line matched, and more net weight than the
+                        ordered weight in total
   fully received     -- every line matched
-  partially received -- otherwise
+  partially received -- otherwise, even when one line brought more than the
+                        whole order weighs while another is still due
+Material In counts a PO as completed (its Completed section) only when fully or
+extra received, i.e. once the whole order is in.
 """
 
 from __future__ import annotations
@@ -71,10 +75,10 @@ def receiving_status(lines: list[dict]) -> str:
     """po_header.status for a PO from its line_match results."""
     if not any(l["received_boxes"] for l in lines):
         return "pending"
+    if not all(l["matched"] for l in lines):
+        return "partially received"
     received = sum(l["received_weight"] for l in lines)
     ordered = sum(l["ordered_weight"] or 0 for l in lines)
     if ordered > 0 and received > ordered:   # no ordered weight: nothing to exceed
         return "extra received"
-    if lines and all(l["matched"] for l in lines):
-        return "fully received"
-    return "partially received"
+    return "fully received"

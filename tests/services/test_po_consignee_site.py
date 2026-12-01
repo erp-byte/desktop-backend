@@ -43,10 +43,10 @@ def _where(**filters):
     return po_query.build_where(filters=filters, include_deleted=False, entity_scope=None)
 
 
-def test_site_section_matches_the_sites_and_skips_received():
+def test_site_section_matches_the_sites_and_skips_completed():
     where, params = _where(section="site", site="W202,A185")
     assert f"COALESCE({cs.CONSIGNEE_SITE_KEY_SQL} = ANY($1::text[]), FALSE)" in where
-    assert "NOT (EXISTS (SELECT 1 FROM po_box" in where
+    assert f"NOT ({po_query._COMPLETE_PREDICATE})" in where
     assert "W202" in params[0] and "A185" in params[0]
 
 
@@ -63,15 +63,40 @@ def test_site_section_without_sites_is_empty():
 def test_pending_leaves_the_sites_out():
     where, params = _where(section="pending", site="W202")
     assert f"NOT COALESCE({cs.CONSIGNEE_SITE_KEY_SQL} = ANY($1::text[]), FALSE)" in where
-    assert "NOT (EXISTS" in where
+    assert f"NOT ({po_query._COMPLETE_PREDICATE})" in where
     assert "po_date" not in where
 
 
-def test_completed_is_every_received_po():
+def test_completed_is_every_wholly_received_po():
+    """Fully or extra received (both need every line in), with a box behind it;
+    a PO only partly received stays in its Site / Pending section."""
     where, params = _where(section="completed", site="W202")
     assert cs.CONSIGNEE_SITE_KEY_SQL not in where
-    assert "(EXISTS (SELECT 1 FROM po_box" in where and "NOT (EXISTS" not in where
+    assert f"({po_query._COMPLETE_PREDICATE})" in where and "NOT (" not in where
+    assert "'fully received', 'extra received'" in po_query._COMPLETE_PREDICATE
+    assert "EXISTS (SELECT 1 FROM po_box" in po_query._COMPLETE_PREDICATE
     assert params == []
+
+
+def test_last_received_at_is_a_sort_key():
+    assert po_query.parse_sort("last_received_at:desc") == ("last_received_at", "DESC")
+    sql = po_query.list_page_sql("TRUE", "last_received_at", "DESC", 0)
+    assert "MAX(b.created_at)" in sql and "AS last_received_at" in sql
+    assert "ORDER BY last_received_at DESC NULLS LAST, transaction_no" in sql
+    assert "LIMIT $1 OFFSET $2" in sql
+
+
+def test_list_item_keeps_the_status_and_receipt_time():
+    """The list's response model must carry them: Material In tags each row
+    with the status, and it once silently dropped it."""
+    from datetime import datetime, timezone
+    from app.modules.purchase.schemas.po_api import PoListItem
+    from tests.services.test_po_consignee_address_endpoints import _row
+    item = PoListItem(**po_query.header_row_to_listitem(_row(
+        status="partially received",
+        last_received_at=datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc))))
+    assert item.status == "partially received"
+    assert item.last_received_at == "2026-11-25T09:30:00Z"
 
 
 def test_older_client_date_partition_still_works():
