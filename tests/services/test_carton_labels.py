@@ -603,4 +603,150 @@ def test_cartons_on_an_older_143_without_packed_on_is_a_503_saying_rerun(client_
     res = client_with(OldSchema()).get(CARTONS)
     assert res.status_code == 503
     assert res.json()["error"] == "master_not_installed"
-    assert "again" in res.json()["message"] and "packed_on" in res.json()["message"]
+    assert "143" in res.json()["message"] and "144" in res.json()["message"]
+
+
+# ── Del Monte (migration 144) ────────────────────────────────────────────────
+MIGRATION_144 = Path(__file__).parents[2] / "app" / "db" / "144_carton_label_delmonte.sql"
+
+MEDJOUL = {
+    "fg_sku_name": "Del Monte Large Medjoul Dates 500g",
+    "label_format": "delmonte",
+    "name_on_label": "LARGE\nMEDJOUL DATES 500g",
+    "pack_size_g": 500, "packets_per_carton": 16, "shelf_life_months": 6,
+    "marketer_name": "Del Monte Foods Private Limited",
+    "marketer_address": "Ground Floor, 31, Sarojini Devi Road, Secunderabad - 500003,\nTelangana",
+    "marketer_fssai": "10012064000180",
+    "packer_name": "Candor Foods Private Limited",
+    "packer_address": "W202A, MIDC, TTC Industrial Area, Khairne, Navi Mumbai, Thane,\nMaharashtra - 400710.",
+    "packer_fssai": "10016022005363",
+    "importer_name": "AAT Impex Private Limited",
+    "importer_address": "BLOCK NO. 981/002, NAVAGAM ROAD, BAREJA, Ahmedabad\nMunicipal Corporation, Ahmedabad, Gujarat - 382425",
+    "importer_fssai": "10723999000275",
+    "country_of_origin": "ISRAEL",
+    "storage_text": "Store under refrigeration at 2–4 °C.\nFor extended shelf-life can be stored at −18 °C",
+    "ean_code": "7290104570551",
+}
+DM_ROW = {**PUMPKIN, **MEDJOUL, "label_id": 40, "customer_key": "delmonte", "mrp": None,
+          "pack_size_g": Decimal("500.00")}
+for _k in ("marketer_name", "marketer_address", "marketer_fssai", "packer_name",
+           "packer_address", "packer_fssai", "storage_text"):
+    PUMPKIN.setdefault(_k, None)
+    BLUEBERRY.setdefault(_k, None)
+
+
+@pytest.mark.parametrize("name", ["DEL MONTE FOODS PRIVATE LIMITED", "Del Monte Foods Pvt Ltd",
+                                  "Delmonte Foods", "del-monte"])
+def test_customer_key_for_del_monte_spellings(name):
+    assert svc.customer_key_for(name) == "delmonte"
+
+
+@pytest.mark.parametrize("name", ["Del Montessori School", "Monte Carlo Foods", "Delhi Mart"])
+def test_customer_key_for_near_misses_is_not_del_monte(name):
+    assert svc.customer_key_for(name) != "delmonte"
+
+
+def test_del_monte_sql_pattern_uses_postgres_word_boundaries():
+    p = svc.CUSTOMERS["delmonte"]["sql_pattern"]
+    assert r"\b" not in p and r"\y" in p
+
+
+def test_create_a_del_monte_row_keeps_every_block_and_its_lines(client_with):
+    conn = Conn(existing=None)
+    res = client_with(conn).post(f"{BASE}?customer_key=delmonte", json=MEDJOUL)
+    assert res.status_code == 201, res.text
+    (sql, args), = conn.sql_of("INSERT INTO carton_label_master")
+    cols = re.search(r"\(([^)]*)\) VALUES", sql).group(1).split(", ")
+    row = dict(zip(cols, args))
+    assert row["customer_key"] == "delmonte" and row["label_format"] == "delmonte"
+    assert row["name_on_label"] == "LARGE\nMEDJOUL DATES 500g"
+    assert row["marketer_address"].count("\n") == 1 and row["packer_fssai"] == "10016022005363"
+    assert row["storage_text"].startswith("Store under refrigeration")
+
+
+@pytest.mark.parametrize("customer, fmt", [("dmart", "delmonte"), ("delmonte", "dmart_brand"), ("delmonte", "imported")])
+def test_a_customer_only_takes_its_own_layouts(client_with, customer, fmt):
+    body = {**MEDJOUL, "label_format": fmt, "mrp": 100}
+    res = client_with(Conn()).post(f"{BASE}?customer_key={customer}", json=body)
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_format"
+
+
+@pytest.mark.parametrize("missing", ["marketer_name", "marketer_address", "marketer_fssai",
+                                     "packer_name", "packer_address", "packer_fssai", "ean_code"])
+def test_del_monte_row_needs_its_marketer_packer_and_ean(client_with, missing):
+    res = client_with(Conn()).post(f"{BASE}?customer_key=delmonte", json={**MEDJOUL, missing: None})
+    assert res.status_code == 400
+    assert res.json()["details"]["field"] == missing
+
+
+def test_del_monte_importer_block_is_optional_but_whole(client_with):
+    none = {**MEDJOUL, "importer_name": None, "importer_address": None, "importer_fssai": None}
+    assert client_with(Conn()).post(f"{BASE}?customer_key=delmonte", json=none).status_code == 201
+    half = {**MEDJOUL, "importer_fssai": None}
+    res = client_with(Conn()).post(f"{BASE}?customer_key=delmonte", json=half)
+    assert res.status_code == 400 and res.json()["details"]["field"] == "importer_fssai"
+
+
+@pytest.mark.parametrize("field", ["name_on_label", "marketer_address", "packer_address", "importer_address", "storage_text"])
+def test_del_monte_blocks_fit_two_lines(client_with, field):
+    res = client_with(Conn()).post(f"{BASE}?customer_key=delmonte", json={**MEDJOUL, field: "a\nb\nc"})
+    assert res.status_code == 400
+    assert res.json()["error"] == "too_many_lines" and res.json()["details"]["field"] == field
+
+
+def test_patch_a_del_monte_row_checks_it_against_del_monte(client_with):
+    conn = Conn(current=DM_ROW)
+    res = client_with(conn).patch(f"{BASE}/40", json={"storage_text": "Store in a cool, dry place."})
+    assert res.status_code == 200, res.text
+    res = client_with(Conn(current=DM_ROW)).patch(f"{BASE}/40", json={"label_format": "imported"})
+    assert res.status_code == 400 and res.json()["error"] == "invalid_format"
+
+
+def test_job_card_read_for_del_monte(client_with):
+    conn = Conn(jc=_jc("DEL MONTE FOODS PRIVATE LIMITED", article="Del Monte Large Medjoul Dates 500g"), label=DM_ROW)
+    body = client_with(conn).get(f"{BASE}/job-card/91839840").json()
+    assert body["customer_key"] == "delmonte" and body["customer_label"] == "Del Monte Foods"
+    assert body["label"]["packer_name"] == "Candor Foods Private Limited"
+    (_, args), = conn.sql_of("FROM carton_label_master")
+    assert args[0] == "delmonte"
+
+
+def test_list_for_del_monte_uses_its_pattern(client_with):
+    conn = Conn(labels=[DM_ROW], missing=["Delmonte Prunes 130g [1 Case x 40 unit]"])
+    body = client_with(conn).get(f"{BASE}?customer_key=delmonte").json()
+    assert body["customer_label"] == "Del Monte Foods"
+    (sql, args), = conn.sql_of("WITH seen AS")
+    assert args[1] == "delmonte" and "monte" in args[0]
+
+
+def test_migration_144_widens_both_checks_and_adds_the_blocks():
+    sql = MIGRATION_144.read_text(encoding="utf-8")
+    for col in ("marketer_name", "marketer_address", "marketer_fssai", "packer_name",
+                "packer_address", "packer_fssai", "storage_text"):
+        assert f"ADD COLUMN IF NOT EXISTS {col}" in sql
+    assert "customer_key IN ('dmart', 'delmonte')" in sql
+    assert "label_format IN ('dmart_brand', 'imported', 'delmonte')" in sql
+    assert sql.count("DROP CONSTRAINT IF EXISTS") == 2
+
+
+@requires_pglast
+def test_migration_144_is_valid_postgres():
+    # BEGIN, ALTER (columns), DROP, ADD, DROP, ADD, COMMIT
+    assert len(pglast.parse_sql(MIGRATION_144.read_text(encoding="utf-8"))) == 7
+
+
+def test_job_card_read_before_migration_144_says_so_instead_of_500(client_with):
+    """The reads select 144's columns; a backend deployed before 144 must not
+    break DMart's stickers with a 500."""
+    import asyncpg
+
+    class NoColumns(Conn):
+        async def fetchrow(self, sql, *args):
+            if "FROM carton_label_master" in sql:
+                raise asyncpg.UndefinedColumnError('column "marketer_name" does not exist')
+            return await super().fetchrow(sql, *args)
+
+    res = client_with(NoColumns(jc=_jc("Avenue Supermarts Limited (Jaipur)"))).get(f"{BASE}/job-card/34362692")
+    assert res.status_code == 200
+    assert res.json()["reason"] == "master_not_installed"

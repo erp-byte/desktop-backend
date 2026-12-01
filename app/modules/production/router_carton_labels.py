@@ -49,9 +49,10 @@ def _customer(customer_key: str) -> str:
 
 @asynccontextmanager
 async def _master_installed():
-    """A database without migration 143 — or with an early copy of it that did
-    not yet add sfg_box.packed_on — answers 503 saying what to run, not a 500
-    (a 500 also loses the CORS headers, so the browser reports it as CORS)."""
+    """A database without migration 143, with an early copy of it (no
+    sfg_box.packed_on), or without 144 (no Del Monte columns) answers 503 saying
+    what to run, not a 500 (a 500 also loses the CORS headers, so the browser
+    reports it as CORS)."""
     try:
         yield
     except asyncpg.UndefinedTableError:
@@ -63,9 +64,9 @@ async def _master_installed():
     except asyncpg.UndefinedColumnError:
         raise HTTPException(503, detail={
             "error": "master_not_installed",
-            "message": "This database has an older copy of migration 143 — run "
-                       "143_carton_label_master.sql again (it adds sfg_box.packed_on; "
-                       "safe to re-run).",
+            "message": "This database is missing carton label columns — run "
+                       "143_carton_label_master.sql and 144_carton_label_delmonte.sql "
+                       "(both safe to re-run).",
         }) from None
 
 
@@ -88,6 +89,13 @@ class CartonLabelCreate(BaseModel):
     importer_fssai: Optional[str] = Field(None, max_length=40)
     country_of_origin: Optional[str] = Field(None, max_length=80)
     ean_code: Optional[str] = Field(None, max_length=20)
+    marketer_name: Optional[str] = Field(None, max_length=200)
+    marketer_address: Optional[str] = Field(None, max_length=500)
+    marketer_fssai: Optional[str] = Field(None, max_length=40)
+    packer_name: Optional[str] = Field(None, max_length=200)
+    packer_address: Optional[str] = Field(None, max_length=500)
+    packer_fssai: Optional[str] = Field(None, max_length=40)
+    storage_text: Optional[str] = Field(None, max_length=300)
     is_active: bool = True
 
 
@@ -104,6 +112,13 @@ class CartonLabelPatch(BaseModel):
     importer_fssai: Optional[str] = Field(None, max_length=40)
     country_of_origin: Optional[str] = Field(None, max_length=80)
     ean_code: Optional[str] = Field(None, max_length=20)
+    marketer_name: Optional[str] = Field(None, max_length=200)
+    marketer_address: Optional[str] = Field(None, max_length=500)
+    marketer_fssai: Optional[str] = Field(None, max_length=40)
+    packer_name: Optional[str] = Field(None, max_length=200)
+    packer_address: Optional[str] = Field(None, max_length=500)
+    packer_fssai: Optional[str] = Field(None, max_length=40)
+    storage_text: Optional[str] = Field(None, max_length=300)
     is_active: Optional[bool] = None
 
 

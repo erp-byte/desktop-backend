@@ -1,19 +1,28 @@
-"""Carton label master (migration 143): per-(customer, article) data for the
-shipper-carton stickers printed from a job card's packaging (FG) card.
+"""Carton label master (migrations 143, 144): per-(customer, article) data for
+the shipper-carton stickers printed from a job card's packaging (FG) card.
 
 The ERP knows the article, the customer and the packing date; it does not know
 what the customer's carton sticker needs on top of that — the name as printed,
 MRP, packets per carton, shelf life, and for imported fruit the importer block
 and EAN-13. This table holds exactly that, one row per customer + article.
 
-Only DMart (Avenue Supermarts) has a sticker format today. Two layouts:
+Two customers have sticker formats, three layouts between them:
 
+    DMart (Avenue Supermarts)
     dmart_brand  DMart's own brands (Healthy Choice, Premia): batch / packing
                  date / use-by, name, "M.R.P. ... Each x N packets", net weight,
                  packed-by block, DMart's customer-care e-mail and phone.
     imported     Imported dried fruit packed and marketed by Candor: importer
                  block with its FSSAI licence, country of origin, net quantity,
                  batch / dates, EAN-13 barcode, handling icons. No MRP line.
+
+    Del Monte Foods (migration 144)
+    delmonte     Candor's sticker for Del Monte cartons: the title, "Marketed by"
+                 / "Packed at" / "Imported by" blocks each with an FSSAI licence,
+                 country of origin, storage, net quantity, batch / dates, EAN-13,
+                 QR, stacking and handling marks, veg mark. Every block is per
+                 article (all editable), so one layout serves every Del Monte
+                 article. No MRP line.
 
 The service is HTTP-agnostic: functions return plain dicts, and a refusal is
 {"error": code, "message": ..., "details": ...} for the router to map.
@@ -40,24 +49,47 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
         # Postgres regex \b is a BACKSPACE, so the Python pattern would never
         # match "D-Mart" there.
         "sql_pattern": r"avenue\s*super\s*marts?|\yd\s*-?\s*mart\y",
+        "formats": ("dmart_brand", "imported"),
+    },
+    # "DEL MONTE FOODS PRIVATE LIMITED" on SOs; articles spell it "Del monte" /
+    # "Delmonte".
+    "delmonte": {
+        "label": "Del Monte Foods",
+        "pattern": re.compile(r"\bdel\s*-?\s*monte\b", re.I),
+        "sql_pattern": r"\ydel\s*-?\s*monte\y",
+        "formats": ("delmonte",),
     },
 }
 
-LABEL_FORMATS = ("dmart_brand", "imported")
+LABEL_FORMATS = ("dmart_brand", "imported", "delmonte")
+
+# A block's address, the title and the storage lines get two lines each on the
+# Del Monte sticker (fixed positions); more would print over the next block.
+MAX_LINES = 2
 
 # Columns a caller may set. label_id / created_at / updated_* are the server's.
 _WRITABLE = (
     "fg_sku_name", "label_format", "name_on_label", "pack_size_g",
     "packets_per_carton", "mrp", "shelf_life_months", "importer_name",
     "importer_address", "importer_fssai", "country_of_origin", "ean_code",
+    "marketer_name", "marketer_address", "marketer_fssai",
+    "packer_name", "packer_address", "packer_fssai", "storage_text",
     "is_active",
+)
+
+# Free-text columns: trimmed, inner newlines kept (address / title lines).
+_TEXT_COLS = (
+    "name_on_label", "importer_name", "importer_fssai", "country_of_origin",
+    "importer_address", "marketer_name", "marketer_address", "marketer_fssai",
+    "packer_name", "packer_address", "packer_fssai", "storage_text",
 )
 
 _COLUMNS = (
     "label_id, customer_key, fg_sku_name, label_format, name_on_label, "
     "pack_size_g, packets_per_carton, mrp, shelf_life_months, importer_name, "
-    "importer_address, importer_fssai, country_of_origin, ean_code, is_active, "
-    "created_at, updated_at, updated_by"
+    "importer_address, importer_fssai, country_of_origin, ean_code, "
+    "marketer_name, marketer_address, marketer_fssai, packer_name, packer_address, "
+    "packer_fssai, storage_text, is_active, created_at, updated_at, updated_by"
 )
 
 # The same fold bom_write_service uses (_NORM_FG_SQL), for reading names off
@@ -70,7 +102,8 @@ def _err(code: str, message: str, **details) -> dict:
 
 
 def customer_key_for(customer_name: Any) -> str | None:
-    """'dmart' for any Avenue Supermarts / D-Mart spelling, else None."""
+    """'dmart' for any Avenue Supermarts / D-Mart spelling, 'delmonte' for Del
+    Monte, else None."""
     name = normalise_key(customer_name)
     if not name:
         return None
@@ -133,8 +166,7 @@ def _clean(payload: dict, *, partial: bool) -> tuple[dict, dict | None]:
         v = payload[k]
         if k == "fg_sku_name":
             row[k] = normalise_key(v)
-        elif k in ("name_on_label", "importer_name", "importer_fssai",
-                   "country_of_origin", "importer_address"):
+        elif k in _TEXT_COLS:
             row[k] = _text(v)
         elif k == "ean_code":
             row[k] = re.sub(r"\s+", "", str(v)) if v not in (None, "") else None
@@ -160,7 +192,11 @@ def _clean(payload: dict, *, partial: bool) -> tuple[dict, dict | None]:
     return row, None
 
 
-def _check_row(r: dict) -> dict | None:
+def _lines(v: Any) -> int:
+    return len([x for x in str(v or "").split("\n") if x.strip()])
+
+
+def _check_row(r: dict, customer_key: str) -> dict | None:
     """Rules on the whole row (create, or stored row + PATCH)."""
     if not r.get("fg_sku_name"):
         return _err("missing_field", "fg_sku_name is required", field="fg_sku_name")
@@ -168,6 +204,11 @@ def _check_row(r: dict) -> dict | None:
         return _err("missing_field", "name_on_label is required", field="name_on_label")
     if r.get("label_format") not in LABEL_FORMATS:
         return _err("invalid_format", f"label_format must be one of {', '.join(LABEL_FORMATS)}",
+                    field="label_format")
+    allowed = CUSTOMERS[customer_key]["formats"]
+    if r["label_format"] not in allowed:
+        return _err("invalid_format",
+                    f"{CUSTOMERS[customer_key]['label']} stickers use the {', '.join(allowed)} layout",
                     field="label_format")
     pack = r.get("pack_size_g")
     if pack is None or Decimal(str(pack)) <= 0:
@@ -193,6 +234,26 @@ def _check_row(r: dict) -> dict | None:
                         ("ean_code", "the EAN-13")):
             if not r.get(k):
                 return _err("missing_field", f"An imported-fruit sticker needs {what}", field=k)
+    if r["label_format"] == "delmonte":
+        for k, what in (("marketer_name", "who it is marketed by"),
+                        ("marketer_address", "the marketer's address"),
+                        ("marketer_fssai", "the marketer's FSSAI licence no."),
+                        ("packer_name", "where it is packed"),
+                        ("packer_address", "the packing unit's address"),
+                        ("packer_fssai", "the packing unit's FSSAI licence no."),
+                        ("ean_code", "the EAN-13")):
+            if not r.get(k):
+                return _err("missing_field", f"A Del Monte sticker needs {what}", field=k)
+        # "Imported by" is optional (not every article is imported), but whole.
+        given = [k for k in ("importer_name", "importer_address", "importer_fssai") if r.get(k)]
+        if given and len(given) < 3:
+            missing = next(k for k in ("importer_name", "importer_address", "importer_fssai") if not r.get(k))
+            return _err("missing_field", "Fill the whole \"Imported by\" block or leave it empty", field=missing)
+        for k, what in (("name_on_label", "The title"), ("marketer_address", "The marketer's address"),
+                        ("packer_address", "The packing unit's address"),
+                        ("importer_address", "The importer's address"), ("storage_text", "Storage")):
+            if _lines(r.get(k)) > MAX_LINES:
+                return _err("too_many_lines", f"{what} fits on {MAX_LINES} lines of the sticker", field=k)
     return None
 
 
@@ -266,9 +327,10 @@ async def label_for_job_card(conn, job_card_id: int) -> dict | None:
             f"SELECT {_COLUMNS} FROM carton_label_master "
             "WHERE customer_key = $1 AND lower(fg_sku_name) = lower($2) AND is_active",
             key, normalise_key(jc["fg_sku_name"]))
-    except asyncpg.UndefinedTableError:
-        # Backend deployed before migration 143: say so on the card instead of
-        # a 500 the operator can do nothing with.
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        # Backend deployed before migration 143 (no table) or 144 (no Del Monte
+        # columns): say so on the card instead of a 500 the operator can do
+        # nothing with — for every customer, DMart included.
         out["reason"] = "master_not_installed"
         return out
     if row is None:
@@ -285,7 +347,7 @@ async def create_label(conn, customer_key: str, payload: dict, *, actor: str) ->
     if err:
         return err
     row.setdefault("is_active", True)
-    err = _check_row(row)
+    err = _check_row(row, customer_key)
     if err:
         return err
     existing = await conn.fetchrow(
@@ -323,7 +385,7 @@ async def update_label(conn, label_id: int, payload: dict, *, actor: str) -> dic
     if not changes:
         return {"label": _serialise(current)}
     merged = {**dict(current), **changes}
-    err = _check_row(merged)
+    err = _check_row(merged, current["customer_key"])
     if err:
         return err
     if "fg_sku_name" in changes and changes["fg_sku_name"].lower() != current["fg_sku_name"].lower():
