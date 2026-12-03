@@ -158,6 +158,18 @@ def test_completed_lists_the_latest_received_first():
     assert datetime.fromisoformat(got["TR-G"].replace("Z", "+00:00")) == _at(18)
 
 
+def test_completed_by_inward_date_the_first_box():
+    resp = _list(section="completed", site="W202", sort="first_received_at:asc")
+    assert _txns(resp) == ["TR-C", "TR-G", "TR-D"]          # first boxes: 10, 17, 25 Nov
+    got = {i.transaction_no: i.first_received_at for i in resp.items}
+    assert datetime.fromisoformat(got["TR-G"].replace("Z", "+00:00")) == _at(17)
+
+
+def test_a_po_with_no_box_has_no_inward_date():
+    got = {i.transaction_no: i.first_received_at for i in _list(section="site", site="W202").items}
+    assert got["TR-A"] is None
+
+
 def test_pos_with_no_box_sort_after_received_ones():
     resp = _list(section="site", site="W202", sort="last_received_at:desc")
     assert _txns(resp)[0] == "TR-B"

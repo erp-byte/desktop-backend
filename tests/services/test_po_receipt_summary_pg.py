@@ -98,6 +98,16 @@ def _call(endpoint, *args, **kwargs):
     return asyncio.run(go())
 
 
+def _with_pool(fn):
+    async def go():
+        pool = await _pool()
+        try:
+            return await fn(pool)
+        finally:
+            await pool.close()
+    return asyncio.run(go())
+
+
 def _summary(txn: str, user=ADMIN) -> dict:
     return _call(po_router.get_receipt_summary, txn, include_deleted=False, user=user)
 
@@ -115,6 +125,15 @@ def test_each_line_carries_its_gross_weight():
     by_line = {l["line_number"]: l for l in _summary("TR-1")["lines"]}
     assert by_line[1]["received_weight"] == 50 and by_line[1]["received_gross_weight"] == 51.7
     assert by_line[2]["received_gross_weight"] is None            # its box records no gross
+
+
+def test_the_inward_date_is_when_the_first_box_was_entered():
+    async def stamp(pool):
+        await pool.execute("UPDATE po_box SET created_at = '2026-11-27 10:15+05:30' WHERE box_id = 'b2'")
+        await pool.execute("UPDATE po_box SET created_at = '2026-11-28 09:00+05:30' WHERE box_id IN ('b1', 'b3')")
+    _with_pool(stamp)
+    assert _summary("TR-1")["inward_at"] == "2026-11-27T04:45:00Z"
+    assert _summary("TR-2")["inward_at"] is None                  # nothing received yet
 
 
 def test_each_line_says_whether_a_count_was_entered():

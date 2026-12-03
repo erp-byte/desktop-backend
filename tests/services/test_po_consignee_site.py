@@ -125,6 +125,14 @@ def test_last_received_at_is_a_sort_key():
     assert "LIMIT $1 OFFSET $2" in sql
 
 
+def test_first_received_at_is_a_sort_key():
+    """The inward date: when the PO's first box was entered."""
+    assert po_query.parse_sort("first_received_at:asc") == ("first_received_at", "ASC")
+    sql = po_query.list_page_sql("TRUE", "first_received_at", "ASC", 0)
+    assert "MIN(b.created_at)" in sql and "AS first_received_at" in sql
+    assert "ORDER BY first_received_at ASC NULLS LAST, transaction_no" in sql
+
+
 def test_list_item_keeps_the_status_and_receipt_time():
     """The list's response model must carry them: Material In tags each row
     with the status, and it once silently dropped it."""

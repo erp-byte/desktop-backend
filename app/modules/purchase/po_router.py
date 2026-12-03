@@ -395,6 +395,8 @@ async def get_receipt_summary(
     (po_query._COMPLETE_PREDICATE), so a PO there reports completed=true.
     `receiving` holds the Stores team's details of the receipt (warehouse,
     vehicle, invoice, GRN ...) for the summary beside the articles.
+    `inward_at`: when the first box was entered, i.e. when the inward was
+    created (the ERP keeps no other inward date); null until a box is in.
     """
     header = await _fetch_header(request, transaction_no, include_deleted, user)
 
@@ -402,6 +404,8 @@ async def get_receipt_summary(
     async with pool.acquire() as conn:
         rows = await conn.fetch(receipt_match.LINE_RECEIPT_SQL, transaction_no)
         stored = await conn.fetchrow("SELECT * FROM po_header WHERE transaction_no = $1", transaction_no)
+        inward_at = await conn.fetchval(
+            "SELECT MIN(created_at) FROM po_box WHERE transaction_no = $1", transaction_no)
 
     # The same rule as the stored po_header.status (services/receipt_match.py).
     lines = [
@@ -421,6 +425,7 @@ async def get_receipt_summary(
         "completed": any(l["received_boxes"] for l in lines) and all(l["matched"] for l in lines),
         "status": status,
         "receiving": po_query.receiving_details(stored),
+        "inward_at": po_query.to_iso_ts(inward_at),
         "total_lines": len(lines),
         "lines": lines,
     }

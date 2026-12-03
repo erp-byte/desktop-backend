@@ -160,6 +160,8 @@ class PoListItem(BaseModel):
     status: str | None = None
     # When the PO's last box was entered; None while none is.
     last_received_at: str | None = None
+    # When its first box was: the inward date (Material In's Completed column).
+    first_received_at: str | None = None
     supplier_id: str | None = None
     gross_total: float | None = None
     total_amount: float | None = None

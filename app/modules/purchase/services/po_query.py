@@ -65,8 +65,9 @@ _ILIKE_FIELDS: dict[str, str] = {
 
 # Sort keys list_page_sql adds to each row, not po_header columns:
 # last_received_at, when the PO's last box was entered (Material In's Completed
-# section lists the latest received first).
-_COMPUTED_SORT_COLUMNS: frozenset[str] = frozenset({"last_received_at"})
+# section lists the latest received first), and first_received_at, when its
+# first box was, i.e. its inward date (the Completed section's date column).
+_COMPUTED_SORT_COLUMNS: frozenset[str] = frozenset({"last_received_at", "first_received_at"})
 
 _SORTABLE_COLUMNS: frozenset[str] = frozenset({
     "po_date", "po_number", "vendor_supplier_name", "supplier_id",
@@ -98,6 +99,10 @@ _COMPLETE_PREDICATE = (
 # When the PO's last box was entered; NULL while none is.
 _LAST_RECEIVED_SQL = (
     "(SELECT MAX(b.created_at) FROM po_box b WHERE b.transaction_no = po_header.transaction_no)"
+)
+# When its first box was: the inward date (the ERP keeps no other); NULL while none is.
+_FIRST_RECEIVED_SQL = (
+    "(SELECT MIN(b.created_at) FROM po_box b WHERE b.transaction_no = po_header.transaction_no)"
 )
 
 _VALID_SECTIONS: frozenset[str] = frozenset({"site", "today", "pending", "completed"})
@@ -286,8 +291,8 @@ def build_where(
 
 def list_page_sql(where_sql: str, sort_col: str, sort_dir: str, n_params: int,
                   sites_last: bool = False) -> str:
-    """One page of GET /api/v1/po: each header row plus when its last box was
-    entered (last_received_at). sort_col and sort_dir come from parse_sort's
+    """One page of GET /api/v1/po: each header row plus when its first and last
+    boxes were entered (first_received_at, last_received_at). sort_col and sort_dir come from parse_sort's
     allowlist, never from the request as given; LIMIT and OFFSET are the two
     parameters after build_where's n_params. With `sites_last`, a third one holds
     the site keys whose POs come after all the others, whatever the sort."""
@@ -296,7 +301,8 @@ def list_page_sql(where_sql: str, sort_col: str, sort_dir: str, n_params: int,
         if sites_last else ""
     )
     return f"""
-        SELECT po_header.*, {_LAST_RECEIVED_SQL} AS last_received_at
+        SELECT po_header.*, {_LAST_RECEIVED_SQL} AS last_received_at,
+               {_FIRST_RECEIVED_SQL} AS first_received_at
           FROM po_header
          WHERE {where_sql}
          ORDER BY {site_order}{sort_col} {sort_dir} NULLS LAST, transaction_no
@@ -354,6 +360,8 @@ def header_row_to_listitem(row) -> dict:
         "status": row["status"] if "status" in row.keys() else None,
         "last_received_at": to_iso_ts(row["last_received_at"])
         if "last_received_at" in row.keys() else None,
+        "first_received_at": to_iso_ts(row["first_received_at"])
+        if "first_received_at" in row.keys() else None,
         "gross_total": _f(row["gross_total"]),
         "total_amount": _f(row["total_amount"]),
         "sgst_amount": _f(row["sgst_amount"]),
