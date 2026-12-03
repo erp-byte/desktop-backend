@@ -1,8 +1,9 @@
 """When a PO line, and a PO, counts as received in full.
 
-One rule for both the stored po_header.status (router._refresh_receiving_status,
-run on every box change) and GET /po/{txn}/receipt-summary (the ✓ per line in
-the Material In Completed view), so the two never disagree.
+One rule for both the stored po_header.status (refresh_receiving_status, run on
+every box change and when a received PO is uploaded again) and GET
+/po/{txn}/receipt-summary (the ✓ per line in the Material In Completed view), so
+the two never disagree.
 
 A line is matched when what arrived covers what was ordered:
   * weight -- the ordered weight (po_line.po_weight) is the measure: received
@@ -27,17 +28,23 @@ from __future__ import annotations
 
 from app.modules.purchase.services.po_query import _WEIGHT_MATCH_FACTOR
 
+# Held until the transaction commits: section numbers, box numbers and box ids
+# are each "the next free one", so two saves on one PO must not interleave.
+BOX_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('po_box:' || $1))"
+
 # Per line of a PO: ordered weight and quantity, and what its boxes add up to.
 LINE_RECEIPT_SQL = """
     SELECT l.line_number, l.sku_name, l.particulars, l.pack_count, l.po_weight,
            COALESCE(r.rec_wt, 0)  AS received_weight,
            r.counted              AS counted,
-           COALESCE(r.n_boxes, 0) AS received_boxes
+           COALESCE(r.n_boxes, 0) AS received_boxes,
+           r.rec_gross            AS received_gross_weight
       FROM po_line l
       LEFT JOIN LATERAL (
-          SELECT SUM(b.net_weight) AS rec_wt,
-                 SUM(b.count)      AS counted,
-                 COUNT(b.box_id)   AS n_boxes
+          SELECT SUM(b.net_weight)   AS rec_wt,
+                 SUM(b.count)        AS counted,
+                 COUNT(b.box_id)     AS n_boxes,
+                 SUM(b.gross_weight) AS rec_gross
             FROM po_box b
            WHERE b.transaction_no = l.transaction_no
              AND b.line_number    = l.line_number
@@ -82,3 +89,16 @@ def receiving_status(lines: list[dict]) -> str:
     if ordered > 0 and received > ordered:   # no ordered weight: nothing to exceed
         return "extra received"
     return "fully received"
+
+
+async def refresh_receiving_status(conn, transaction_no: str) -> None:
+    """Set po_header.status from what's been received via boxes. Called on every
+    box change so the Material In dashboard reflects receiving immediately:
+    'pending', 'partially received', 'fully received' (every line matched) or
+    'extra received'."""
+    lines = [line_match(r) for r in await conn.fetch(LINE_RECEIPT_SQL, transaction_no)]
+    status = receiving_status(lines)
+    await conn.execute(
+        "UPDATE po_header SET status = $2 WHERE transaction_no = $1",
+        transaction_no, status,
+    )

@@ -9,9 +9,10 @@ Per-PO failures DO NOT abort the batch — they collect into `errors[]` and
 the response is still 200. The 400/500 envelope is reserved for batch-level
 problems (empty pos[], invalid entity, etc.).
 
-Lines are replaced wholesale on update (DELETE + INSERT) — simpler and
-matches the user's mental model that "the preview Excel is the source of
-truth for this PO".
+On update the preview Excel is the source of truth for the PO's lines. Nothing
+received yet: they are replaced wholesale (DELETE + INSERT). Once boxes hang
+from them (po_section / po_box), each line is updated in place under its own
+number — see _update_received_lines.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.modules.purchase.services import po_event_log
+from app.modules.purchase.services.receipt_match import BOX_LOCK_SQL, refresh_receiving_status
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +146,7 @@ async def _insert_po(conn, *, transaction_no: str, entity: str,
 async def _update_po(conn, *, transaction_no: str, entity: str,
                      header: dict, lines: list[dict]) -> None:
     """UPDATE po_header + replace po_line rows. Caller wraps in transaction."""
+    await conn.execute(BOX_LOCK_SQL, transaction_no)   # no box comes in meanwhile
     h = dict(header)
     h["po_date"] = _coerce_date(h.get("po_date"))
     await conn.execute(
@@ -186,9 +189,96 @@ async def _update_po(conn, *, transaction_no: str, entity: str,
         entity,
         h.get("consignee_address"),
     )
-    # Replace lines wholesale
-    await conn.execute("DELETE FROM po_line WHERE transaction_no = $1", transaction_no)
-    await _insert_lines(conn, transaction_no, lines)
+    stored = await conn.fetch(_STORED_LINES_SQL, transaction_no)
+    if any(s["boxes"] or s["sections"] for s in stored):
+        await _update_received_lines(conn, transaction_no, stored, lines)
+    else:
+        await conn.execute("DELETE FROM po_line WHERE transaction_no = $1", transaction_no)
+        await _insert_lines(conn, transaction_no, lines)
+
+
+_STORED_LINES_SQL = """
+    SELECT l.line_number, l.sku_name, l.pack_count, l.rate,
+           (SELECT COUNT(*) FROM po_box b
+             WHERE b.transaction_no = l.transaction_no AND b.line_number = l.line_number) AS boxes,
+           (SELECT COUNT(*) FROM po_section s
+             WHERE s.transaction_no = l.transaction_no AND s.line_number = l.line_number) AS sections
+      FROM po_line l
+     WHERE l.transaction_no = $1
+     ORDER BY l.line_number
+"""
+
+_UPDATE_LINE_SQL = (
+    "UPDATE po_line SET "
+    + ", ".join(f"{col} = ${n}" for n, col in enumerate(_LINE_COLUMNS, start=3))
+    + " WHERE transaction_no = $1 AND line_number = $2"
+)
+
+
+def _pair_lines(stored, lines: list[dict]) -> dict[int, int]:
+    """{stored line_number: index in `lines`} for the stored lines the upload
+    still has. A pair is always the same article; an article on several lines
+    pairs by quantity and rate, then by position, then in order, with received
+    lines choosing before the rest."""
+    def article(l) -> str:
+        return " ".join(str(l.get("sku_name") or "").split()).lower()
+
+    def num(v):
+        return None if v is None else round(float(v), 3)
+
+    def as_ordered(l):
+        return article(l), num(l.get("pack_count")), num(l.get("rate"))
+
+    def placed(l):
+        return article(l), l.get("line_number")
+
+    every = list(stored)
+    received = [s for s in every if s["boxes"]]
+    rest = [s for s in every if not s["boxes"]]
+    pairs: dict[int, int] = {}
+    free = list(range(len(lines)))
+    for group, key in ((every, as_ordered), (received, placed), (received, article),
+                       (rest, placed), (rest, article)):
+        for s in group:
+            if s["line_number"] in pairs:
+                continue
+            i = next((i for i in free if key(lines[i]) == key(s)), None)
+            if i is not None:
+                pairs[s["line_number"]] = i
+                free.remove(i)
+    return pairs
+
+
+async def _update_received_lines(conn, transaction_no: str, stored, lines: list[dict]) -> None:
+    """Bring the lines of a PO with receiving on it to the upload's, in place: a
+    line keeps its number, so its boxes (and the COA / NCR records naming it)
+    stay on their article, and the stores' own fields stay. A line the upload
+    no longer has goes, unless boxes were received on it: then the whole PO is
+    refused. New lines take numbers never used on this PO."""
+    pairs = _pair_lines(stored, lines)
+    gone = [s for s in stored if s["line_number"] not in pairs]
+    held = [s for s in gone if s["boxes"]]
+    if held:
+        raise ValueError("Not updated: " + "; ".join(
+            f"{s['sku_name']} (line {s['line_number']}) has {s['boxes']} "
+            f"box{'' if s['boxes'] == 1 else 'es'} received but is not in this file"
+            for s in held))
+    if gone:
+        numbers = [s["line_number"] for s in gone]
+        for table in ("po_section", "po_line"):     # sections left empty by deleted boxes
+            await conn.execute(
+                f"DELETE FROM {table} WHERE transaction_no = $1 AND line_number = ANY($2::int[])",
+                transaction_no, numbers,
+            )
+    for number, i in pairs.items():
+        await conn.execute(_UPDATE_LINE_SQL, transaction_no, number,
+                           *(lines[i].get(col) for col in _LINE_COLUMNS))
+    paired = set(pairs.values())
+    new = [line for i, line in enumerate(lines) if i not in paired]
+    first = max(s["line_number"] for s in stored) + 1
+    await _insert_lines(conn, transaction_no,
+                        [{**line, "line_number": n} for n, line in enumerate(new, start=first)])
+    await refresh_receiving_status(conn, transaction_no)
 
 
 async def _insert_lines(conn, transaction_no: str, lines: list[dict]) -> None:

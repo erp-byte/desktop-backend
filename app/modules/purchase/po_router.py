@@ -40,7 +40,7 @@ from app.modules.purchase.schemas.po_api import (
     PreviewResponse,
 )
 from app.modules.purchase.services import po_commit, po_delete, po_preview, po_query, receipt_match
-from app.modules.purchase.services.po_site_scope import address_hidden, hidden_sites_for
+from app.modules.purchase.services.po_site_scope import hidden_sites_for, row_hidden
 from app.modules.purchase.services import po_intimation, qc_intimation
 
 logger = logging.getLogger(__name__)
@@ -213,6 +213,9 @@ async def list_pos(
     # Consignee sites for the site section ("W202" or "W202,A185"); the pending
     # section leaves them out when given.
     site: str | None = Query(None, max_length=200),
+    # Material In: also list the POs of warehouses outside the user's access,
+    # after all the others (po_site_scope).
+    all_sites: bool = Query(False),
     # visibility / pagination
     include_deleted: bool = Query(False),
     page: int = Query(1, ge=1),
@@ -263,8 +266,9 @@ async def list_pos(
         filters=filters,
         include_deleted=include_deleted,
         entity_scope=allowed,
-        hidden_sites=hidden,
+        hidden_sites=[] if all_sites else hidden,
     )
+    last_sites = hidden if all_sites else []
 
     async with pool.acquire() as conn:
         total = await conn.fetchval(
@@ -274,8 +278,8 @@ async def list_pos(
         offset = (page - 1) * page_size
         # bind LIMIT/OFFSET as the next two params
         rows = await conn.fetch(
-            po_query.list_page_sql(where_sql, sort_col, sort_dir, len(params)),
-            *params, page_size, offset,
+            po_query.list_page_sql(where_sql, sort_col, sort_dir, len(params), bool(last_sites)),
+            *params, page_size, offset, *([last_sites] if last_sites else []),
         )
 
     total_pages = max(1, math.ceil(total / page_size)) if total else 1
@@ -286,7 +290,11 @@ async def list_pos(
         "total_pages": total_pages,
         "has_next": page < total_pages,
         "has_prev": page > 1,
-        "items": [po_query.header_row_to_listitem(r) for r in rows],
+        "items": [
+            {**po_query.header_row_to_listitem(r),
+             "other_site": row_hidden(r, hidden)}
+            for r in rows
+        ],
     }
 
 
@@ -297,7 +305,10 @@ async def list_pos(
 
 async def _fetch_header(
     request: Request, transaction_no: str, include_deleted: bool, user: AuthUser,
+    own_site: bool = False,
 ) -> dict:
+    """The PO's header, 404 outside the user's entities -- and, with `own_site`,
+    when it is for a warehouse outside their access (po_site_scope)."""
     if not (1 <= len(transaction_no) <= 64):
         raise AuthError("validation_error", "transaction_no must be 1–64 chars", 400)
 
@@ -318,9 +329,8 @@ async def _fetch_header(
     if allowed is not None and (row["entity"] or "").lower() not in allowed:
         # Don't leak existence across entities — same code as not-found.
         raise AuthError("not_found", "Purchase order not found", 404)
-    hidden = await hidden_sites_for(pool, user)
-    if address_hidden(row["consignee_address"], hidden):
-        # Another warehouse's PO (po_site_scope) — same code as not-found.
+    if own_site and row_hidden(row, await hidden_sites_for(pool, user)):
+        # Another warehouse's PO — same code as not-found.
         raise AuthError("not_found", "Purchase order not found", 404)
     return po_query.header_row_to_listitem(row)
 
@@ -383,16 +393,24 @@ async def get_receipt_summary(
     every line matches. The rule is services/receipt_match.py, which also sets
     the stored po_header.status the Completed section filters on
     (po_query._COMPLETE_PREDICATE), so a PO there reports completed=true.
+    `receiving` holds the Stores team's details of the receipt (warehouse,
+    vehicle, invoice, GRN ...) for the summary beside the articles.
     """
     header = await _fetch_header(request, transaction_no, include_deleted, user)
 
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
         rows = await conn.fetch(receipt_match.LINE_RECEIPT_SQL, transaction_no)
+        stored = await conn.fetchrow("SELECT * FROM po_header WHERE transaction_no = $1", transaction_no)
 
     # The same rule as the stored po_header.status (services/receipt_match.py).
     lines = [
-        {**receipt_match.line_match(r), "sku_name": r["sku_name"], "particulars": r["particulars"]}
+        {
+            **receipt_match.line_match(r),
+            "sku_name": r["sku_name"], "particulars": r["particulars"],
+            "received_gross_weight": float(r["received_gross_weight"])
+            if r["received_gross_weight"] is not None else None,
+        }
         for r in rows
     ]
     status = receipt_match.receiving_status(lines)
@@ -402,6 +420,7 @@ async def get_receipt_summary(
         "consignee_address": header.get("consignee_address"),
         "completed": any(l["received_boxes"] for l in lines) and all(l["matched"] for l in lines),
         "status": status,
+        "receiving": po_query.receiving_details(stored),
         "total_lines": len(lines),
         "lines": lines,
     }
@@ -466,8 +485,8 @@ async def send_qc_intimation(
     Returns per-recipient send status; never hard-fails on WhatsApp errors so
     the caller can surface partial success.
     """
-    # Load PO header (entity-scoped, 404 if missing/wrong entity).
-    header = await _fetch_header(request, transaction_no, include_deleted=False, user=user)
+    # Load PO header (404 if missing, another entity's or another warehouse's).
+    header = await _fetch_header(request, transaction_no, include_deleted=False, user=user, own_site=True)
 
     # Fetch selected lines.
     pool = request.app.state.db_pool

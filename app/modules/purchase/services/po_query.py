@@ -24,8 +24,9 @@ from typing import Any
 from app.core.middleware.request_context import AuthError
 from app.core.sites import scope_keys
 from app.modules.purchase.services.consignee_site import (
-    CONSIGNEE_SITE_KEY_SQL,
+    PO_SITE_KEY_SQL,
     consignee_site,
+    po_site,
 )
 
 
@@ -84,7 +85,7 @@ _WEIGHT_MATCH_FACTOR = 0.99
 # is in: po_header.status reads fully or extra received, both of which need every
 # line matched (services/receipt_match.py). Until then it stays in its Site /
 # Pending section, tagged partially received. The status is refreshed on every
-# box change (router._refresh_receiving_status) and the row's tag is that same
+# box change (receipt_match.refresh_receiving_status) and the row's tag is that same
 # status, so the section and the tag agree. A status claiming receipt with no box
 # behind it does not count.
 _RECEIVED_PREDICATE = (
@@ -158,7 +159,7 @@ def build_where(
     the user can only see those entities (overrides any user-supplied
     entity= filter that's outside the list).
     `hidden_sites`: site keys whose POs the user may not see
-    (po_site_scope.hidden_sites_for); POs addressed to no site stay visible.
+    (po_site_scope.hidden_sites_for); POs for no site stay visible.
     """
     conditions: list[str] = []
     params: list[Any] = []
@@ -217,10 +218,10 @@ def build_where(
             _add(f"{f} <= ${{i}}", hi)
 
     # Material In dashboard section partition, by consignee site:
-    #   site      — not complete yet (nothing or only part received) AND the
-    #               consignee address is for one of the `site` filter's sites
-    #               (consignee_site.py reads the plant code off the start of the
-    #               address)
+    #   site      — not complete yet (nothing or only part received) AND the PO
+    #               is for one of the `site` filter's sites: the Warehouse its
+    #               inward is booked to, else the plant code at the start of its
+    #               consignee address (consignee_site.PO_SITE_KEY_SQL)
     #   pending   — not complete yet AND, when `site` is given, not for those
     #   completed — the whole order received (_COMPLETE_PREDICATE), whatever the site
     # The older client partitions by date instead: `today` is po_date = its
@@ -237,7 +238,7 @@ def build_where(
                 400,
             )
         sites = _site_keys(filters.get("site"))
-        site_match = f"COALESCE({CONSIGNEE_SITE_KEY_SQL} = ANY(${{i}}::text[]), FALSE)"
+        site_match = f"COALESCE({PO_SITE_KEY_SQL} = ANY(${{i}}::text[]), FALSE)"
         today = _parse_date(filters.get("today_date"), "today_date")
         if section == "site":
             if sites:
@@ -265,9 +266,9 @@ def build_where(
     if not include_deleted:
         conditions.append("deleted_at IS NULL")
 
-    # Site scope (po_site_scope): leave out POs addressed to another warehouse.
+    # Site scope (po_site_scope): leave out POs for another warehouse.
     if hidden_sites:
-        _add(f"NOT COALESCE({CONSIGNEE_SITE_KEY_SQL} = ANY(${{i}}::text[]), FALSE)", hidden_sites)
+        _add(f"NOT COALESCE({PO_SITE_KEY_SQL} = ANY(${{i}}::text[]), FALSE)", hidden_sites)
 
     # Entity scope (admin → None; non-admin → restricted to allowed list)
     if entity_scope is not None:
@@ -283,16 +284,22 @@ def build_where(
     return where_sql, params
 
 
-def list_page_sql(where_sql: str, sort_col: str, sort_dir: str, n_params: int) -> str:
+def list_page_sql(where_sql: str, sort_col: str, sort_dir: str, n_params: int,
+                  sites_last: bool = False) -> str:
     """One page of GET /api/v1/po: each header row plus when its last box was
     entered (last_received_at). sort_col and sort_dir come from parse_sort's
     allowlist, never from the request as given; LIMIT and OFFSET are the two
-    parameters after build_where's n_params."""
+    parameters after build_where's n_params. With `sites_last`, a third one holds
+    the site keys whose POs come after all the others, whatever the sort."""
+    site_order = (
+        f"COALESCE({PO_SITE_KEY_SQL} = ANY(${n_params + 3}::text[]), FALSE), "
+        if sites_last else ""
+    )
     return f"""
         SELECT po_header.*, {_LAST_RECEIVED_SQL} AS last_received_at
           FROM po_header
          WHERE {where_sql}
-         ORDER BY {sort_col} {sort_dir} NULLS LAST, transaction_no
+         ORDER BY {site_order}{sort_col} {sort_dir} NULLS LAST, transaction_no
          LIMIT ${n_params + 1} OFFSET ${n_params + 2}
     """
 
@@ -341,6 +348,8 @@ def header_row_to_listitem(row) -> dict:
         "consignee_address": row["consignee_address"] if "consignee_address" in row.keys() else None,
         "consignee_site": consignee_site(row["consignee_address"])
         if "consignee_address" in row.keys() else None,
+        "site": po_site(row["warehouse"] if "warehouse" in row.keys() else None,
+                        row["consignee_address"] if "consignee_address" in row.keys() else None),
         "supplier_id": row["supplier_id"] if "supplier_id" in row.keys() else None,
         "status": row["status"] if "status" in row.keys() else None,
         "last_received_at": to_iso_ts(row["last_received_at"])
@@ -359,6 +368,27 @@ def header_row_to_listitem(row) -> dict:
         "other_charges_non_gst": _f(row["other_charges_non_gst"]),
         "deleted_at": to_iso_ts(row["deleted_at"]) if "deleted_at" in row.keys() else None,
     }
+
+
+# The Stores team's receiving details on po_header (the Material In inward
+# form), plus the approval. Material In's expanded row shows them.
+_RECEIVING_FIELDS: tuple[str, ...] = (
+    "warehouse", "source_location", "customer_party_name", "invoice_number",
+    "challan_number", "lr_number", "vehicle_number", "transporter_name",
+    "inward_authority", "purchased_by", "grn_number", "system_grn_date",
+    "approved_by", "approved_at",
+)
+
+
+def receiving_details(row) -> dict:
+    """The receiving details of a po_header record; a blank one is None."""
+    out: dict[str, Any] = {}
+    for f in _RECEIVING_FIELDS:
+        v = row.get(f)
+        if f in ("system_grn_date", "approved_at"):
+            v = to_iso_ts(v)
+        out[f] = v.strip() or None if isinstance(v, str) else v
+    return out
 
 
 def line_row_to_dict(row) -> dict:

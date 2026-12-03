@@ -8,7 +8,9 @@
 --   count, or where the line has no ordered weight (then the number of boxes);
 --
 --   pending            -- no box
---   extra received     -- more net weight than the ordered weight, in total
+--   extra received     -- every line matched, and more net weight than the
+--                         ordered weight in total (from 1 Dec 2026; before,
+--                         extra weight alone was enough)
 --   fully received     -- every line matched
 --   partially received -- otherwise
 --
@@ -44,9 +46,9 @@ WITH per_line AS (
 ), target AS (
     SELECT transaction_no,
            CASE WHEN n_boxes = 0                    THEN 'pending'
+                WHEN NOT all_matched                THEN 'partially received'
                 WHEN ord_wt > 0 AND rec_wt > ord_wt THEN 'extra received'
-                WHEN all_matched                    THEN 'fully received'
-                ELSE 'partially received' END AS status
+                ELSE 'fully received' END AS status
       FROM po
 )
 UPDATE po_header h

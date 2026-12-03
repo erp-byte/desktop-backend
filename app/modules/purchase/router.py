@@ -23,8 +23,11 @@ from app.modules.purchase.schemas import (
 )
 from app.modules.purchase.schemas.box import BoxOut
 from app.modules.purchase.services.ingest import ingest_po_book
-from app.modules.purchase.services.po_site_scope import address_hidden, hidden_sites_for
-from app.modules.purchase.services.receipt_match import LINE_RECEIPT_SQL, line_match, receiving_status
+from app.modules.purchase.services.po_site_scope import hidden_sites_for, row_hidden
+from app.modules.purchase.services.receipt_match import (
+    BOX_LOCK_SQL as _BOX_LOCK_SQL,
+    refresh_receiving_status as _refresh_receiving_status,
+)
 from app.modules.purchase.services.queries import (
     build_where_clause,
     fetch_po_details,
@@ -53,20 +56,6 @@ def _coerce_date(v):
         return date.fromisoformat(str(v)[:10])
     except (ValueError, TypeError):
         return None
-
-
-async def _refresh_receiving_status(conn, transaction_no: str) -> None:
-    """Set po_header.status from what's been received via boxes. Called on every
-    box change so the Material In dashboard reflects receiving immediately:
-    'pending', 'partially received', 'fully received' (every line matched) or
-    'extra received' -- the rule is services/receipt_match.py, shared with the
-    receipt summary's per-line ✓."""
-    lines = [line_match(r) for r in await conn.fetch(LINE_RECEIPT_SQL, transaction_no)]
-    status = receiving_status(lines)
-    await conn.execute(
-        "UPDATE po_header SET status = $2 WHERE transaction_no = $1",
-        transaction_no, status,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -722,15 +711,17 @@ async def _hidden_sites(pool, user) -> list[str]:
 
 
 async def _assert_site_visible(pool, user, transaction_no: str, header=None) -> None:
-    """404 for a PO addressed to a warehouse outside the user's access
-    (po_site_scope), as for a missing one. `header` is the po_header row when
-    the caller already has it."""
+    """404 for a PO for a warehouse outside the user's access (po_site_scope):
+    booked to one on its inward form, or addressed to one before that -- as for
+    a missing one. `header` is the po_header row when the caller already has it."""
     hidden = await _hidden_sites(pool, user)
     if not hidden:
         return
-    address = header["consignee_address"] if header is not None else await pool.fetchval(
-        "SELECT consignee_address FROM po_header WHERE transaction_no = $1", transaction_no)
-    if address_hidden(address, hidden):
+    if header is None:
+        header = await pool.fetchrow(
+            "SELECT warehouse, consignee_address FROM po_header WHERE transaction_no = $1",
+            transaction_no)
+    if header is not None and row_hidden(header, hidden):
         raise HTTPException(404, detail="Transaction not found.")
 
 
@@ -1279,10 +1270,6 @@ async def stores_update_boxes(request: Request, transaction_no: str, body: Updat
 # ---------------------------------------------------------------------------
 # Box creation helpers (POST /boxes for whole sections, POST /box for one box)
 # ---------------------------------------------------------------------------
-
-# Held until the transaction commits: section numbers, box numbers and box ids
-# are each "the next free one", so two saves on one PO must not interleave.
-_BOX_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('po_box:' || $1))"
 
 # Migration 131 (po_section / po_box client_key) and box_edit_logs have been
 # seen. Until then they are looked for on each save, so the key lookups and the

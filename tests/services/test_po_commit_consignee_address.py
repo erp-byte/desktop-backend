@@ -15,6 +15,9 @@ class RecordingConn:
     async def execute(self, sql, *args):
         self.calls.append((sql, args))
 
+    async def fetch(self, sql, *args):
+        return []                       # nothing received on the PO
+
 
 def _bound(sql: str, args: tuple, column: str):
     """The value bound to `column` in an INSERT column list or an UPDATE SET."""

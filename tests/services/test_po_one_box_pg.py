@@ -265,14 +265,17 @@ def test_backfill_sql_agrees_with_the_backend_rule(db):
     from app.modules.purchase.services.receipt_match import LINE_RECEIPT_SQL, line_match, receiving_status
 
     q(db, "INSERT INTO po_header VALUES ('TR-2', 'cfpl', NULL, 'W202', 'pending', NULL, NULL), "
-          "('TR-3', 'cfpl', NULL, 'W202', 'pending', NULL, NULL), ('TR-4', 'cfpl', NULL, 'W202', 'x', NULL, NULL) "
-          "RETURNING 1")
+          "('TR-3', 'cfpl', NULL, 'W202', 'pending', NULL, NULL), ('TR-4', 'cfpl', NULL, 'W202', 'x', NULL, NULL), "
+          "('TR-5', 'cfpl', NULL, 'W202', 'extra received', NULL, NULL) RETURNING 1")
     q(db, "INSERT INTO po_line (transaction_no, line_number, pack_count, po_weight) VALUES "
-          "('TR-2', 1, 7000, 7000), ('TR-3', 1, 100000, 200), ('TR-3', 2, 10, NULL), ('TR-4', 1, 5, 5) RETURNING 1")
+          "('TR-2', 1, 7000, 7000), ('TR-3', 1, 100000, 200), ('TR-3', 2, 10, NULL), ('TR-4', 1, 5, 5), "
+          "('TR-5', 1, 50, 50), ('TR-5', 2, 10, 10) RETURNING 1")
     q(db, "INSERT INTO po_box (box_id, transaction_no, line_number, section_number, box_number, net_weight, count) "
           "SELECT 'r-' || g, 'TR-2', 1, 1, g, 25, NULL FROM generate_series(1, 280) g RETURNING 1")     # 7000 kg, no counts
     q(db, "INSERT INTO po_box (box_id, transaction_no, line_number, section_number, box_number, net_weight, count) "
           "VALUES ('p-1', 'TR-3', 1, 1, 1, 199, 90000), ('p-2', 'TR-3', 2, 1, 1, 1, NULL) RETURNING 1")  # pcs short
+    q(db, "INSERT INTO po_box (box_id, transaction_no, line_number, section_number, box_number, net_weight, count) "
+          "VALUES ('x-1', 'TR-5', 1, 1, 1, 80, NULL) RETURNING 1")          # 80 kg of 60, line 2 still due
     create(db, **DRAFT, box_number=1, net_weight=30, client_key="k1")                            # main PO: line 2 has nothing
     backfill = (DB / "132_po_receiving_status_backfill.sql").read_text(encoding="utf-8")
     backfill = backfill.replace("BEGIN;", "").replace("COMMIT;", "").strip().rstrip(";")
@@ -288,6 +291,7 @@ def test_backfill_sql_agrees_with_the_backend_rule(db):
     want = _with_pool(by_rule)
     assert got == want
     assert got["TR-2"] == "fully received" and got["TR-3"] == "partially received"
+    assert got["TR-5"] == "partially received"
     assert got["TR-4"] == "pending" and got[TXN] == "partially received"   # 30 of 70 kg
 
 

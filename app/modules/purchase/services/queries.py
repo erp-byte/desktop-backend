@@ -102,11 +102,10 @@ def build_where_clause(
             )
 
     if hidden_sites:
-        from app.modules.purchase.services.consignee_site import CONSIGNEE_SITE_KEY_SQL
+        from app.modules.purchase.services.consignee_site import po_site_key_sql
         param_idx += 1
         conditions.append(
-            f"NOT COALESCE({CONSIGNEE_SITE_KEY_SQL.replace('consignee_address', 'h.consignee_address')}"
-            f" = ANY(${param_idx}::text[]), FALSE)"
+            f"NOT COALESCE({po_site_key_sql('h')} = ANY(${param_idx}::text[]), FALSE)"
         )
         params.append(list(hidden_sites))
 

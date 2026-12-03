@@ -20,20 +20,23 @@ import pytest
 
 from app.modules.purchase import po_router
 from app.modules.purchase.schemas.po_api import PoListResponse
+from app.modules.purchase.services import po_site_scope
 
 PG_URL = os.environ.get("PO_TEST_PG_URL")
 pytestmark = pytest.mark.skipif(not PG_URL, reason="PO_TEST_PG_URL not set")
 
 SCHEMA_NAME = "po_mi_sections"
 ADMIN = SimpleNamespace(is_admin=True, allowed_warehouses=[], role_ids=[])
+W202_USER = SimpleNamespace(is_admin=False, allowed_warehouses=["W202"], role_ids=[7])
 W202 = "W-202(A), MIDC,, TTC Industrial Area, Khairne"
 ELSEWHERE = "Savla Cold Storage, Turbhe"          # names no plant
+A185 = "A-185 , MIDC TTC Industrial Area,, Khairane"
 
 SCHEMA = """
 CREATE TABLE po_header (
     transaction_no TEXT PRIMARY KEY, entity TEXT NOT NULL, po_number TEXT, po_date DATE,
     voucher_type TEXT, order_reference_no TEXT, narration TEXT, vendor_supplier_name TEXT,
-    supplier_id TEXT, consignee_address TEXT, status TEXT NOT NULL DEFAULT 'pending',
+    supplier_id TEXT, consignee_address TEXT, warehouse TEXT, status TEXT NOT NULL DEFAULT 'pending',
     gross_total NUMERIC, total_amount NUMERIC, sgst_amount NUMERIC, cgst_amount NUMERIC,
     igst_amount NUMERIC, round_off NUMERIC, freight_transport_local NUMERIC, apmc_tax NUMERIC,
     packing_charges NUMERIC, freight_transport_charges NUMERIC, loading_unloading_charges NUMERIC,
@@ -41,6 +44,8 @@ CREATE TABLE po_header (
 CREATE TABLE po_box (
     box_id TEXT PRIMARY KEY, transaction_no TEXT NOT NULL, line_number INT,
     net_weight NUMERIC, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE auth_role (role_id INT PRIMARY KEY, role_name TEXT NOT NULL);
+INSERT INTO auth_role VALUES (7, 'store_head'), (8, 'purchase_manager');
 """
 
 
@@ -108,7 +113,7 @@ def db(monkeypatch):
     asyncio.run(teardown())
 
 
-def _list(**query) -> PoListResponse:
+def _list(user=ADMIN, **query) -> PoListResponse:
     """GET /api/v1/po with the endpoint's defaults, validated as its
     response_model validates it."""
     async def go():
@@ -119,7 +124,7 @@ def _list(**query) -> PoListResponse:
                     if name not in ("request", "user")}
             args.update(query)
             request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=pool)))
-            return PoListResponse(**await po_router.list_pos(request, user=ADMIN, **args))
+            return PoListResponse(**await po_router.list_pos(request, user=user, **args))
         finally:
             await pool.close()
     return asyncio.run(go())
@@ -173,3 +178,124 @@ def test_each_row_carries_its_receiving_status():
 def test_the_count_matches_the_section():
     resp = _list(section="completed", site="W202", page_size=2)
     assert resp.total == 3 and len(resp.items) == 2 and resp.total_pages == 2
+
+
+# ── Every location's POs, the user's own first (all_sites) ──────────────────
+
+@pytest.fixture
+def other_site_pos(monkeypatch):
+    """Two A185 POs, newer than every other one, and the real site scope."""
+    monkeypatch.setattr(po_router, "hidden_sites_for", po_site_scope.hidden_sites_for)
+
+    async def add():
+        pool = await _pool()
+        try:
+            await pool.execute(
+                "INSERT INTO po_header (transaction_no, entity, po_number, po_date, status, consignee_address) "
+                "VALUES ('TR-X', 'cfpl', 'TR-X', '2026-11-30', 'pending', $1), "
+                "       ('TR-Y', 'cfpl', 'TR-Y', '2026-11-29', 'fully received', $1)", A185)
+            await pool.execute(
+                "INSERT INTO po_box (box_id, transaction_no, line_number, net_weight, created_at) "
+                "VALUES ('TR-Y-1', 'TR-Y', 1, 10, $1)", _at(30))
+        finally:
+            await pool.close()
+    asyncio.run(add())
+
+
+def test_pending_shows_another_warehouses_pos_after_the_users_own(other_site_pos):
+    resp = _list(W202_USER, section="pending", site="W202", all_sites=True)
+    assert _txns(resp) == ["TR-F", "TR-E", "TR-X"]          # TR-X has the newest PO date
+    assert resp.total == 3
+
+
+def test_completed_shows_another_warehouses_pos_after_the_users_own(other_site_pos):
+    resp = _list(W202_USER, section="completed", site="W202", all_sites=True, sort="last_received_at:desc")
+    assert _txns(resp) == ["TR-D", "TR-G", "TR-C", "TR-Y"]  # TR-Y's box is the latest
+
+
+def test_the_users_own_pos_come_first_across_pages(other_site_pos):
+    q = dict(section="completed", site="W202", all_sites=True, sort="last_received_at:desc", page_size=3)
+    assert _txns(_list(W202_USER, page=1, **q)) == ["TR-D", "TR-G", "TR-C"]
+    assert _txns(_list(W202_USER, page=2, **q)) == ["TR-Y"]
+
+
+def test_the_users_own_pos_come_first_under_a_picked_sort(other_site_pos):
+    resp = _list(W202_USER, section="pending", site="W202", all_sites=True, sort="po_date:asc")
+    assert _txns(resp) == ["TR-E", "TR-F", "TR-X"]
+
+
+def test_the_users_site_section_holds_only_their_site(other_site_pos):
+    resp = _list(W202_USER, section="site", site="W202", all_sites=True)
+    assert sorted(_txns(resp)) == ["TR-A", "TR-B", "TR-H"]
+
+
+def test_another_warehouses_pos_are_marked(other_site_pos):
+    rows = _list(W202_USER, all_sites=True).items
+    assert {i.transaction_no for i in rows if i.other_site} == {"TR-X", "TR-Y"}
+    assert len(rows) == len(POS) + 2
+
+
+def test_other_lists_still_leave_out_another_warehouses_pos(other_site_pos):
+    assert sorted(_txns(_list(W202_USER))) == sorted(POS)
+
+
+@pytest.mark.parametrize("user", [
+    ADMIN,
+    SimpleNamespace(is_admin=False, allowed_warehouses=[], role_ids=[7]),
+    SimpleNamespace(is_admin=False, allowed_warehouses=["W202"], role_ids=[8]),
+], ids=["admin", "no warehouse lock", "purchase team"])
+def test_a_user_of_every_site_keeps_the_plain_order(other_site_pos, user):
+    resp = _list(user, section="pending", site="W202", all_sites=True)
+    assert _txns(resp) == ["TR-X", "TR-F", "TR-E"]
+    assert not any(i.other_site for i in resp.items)
+
+
+# ── The site is the Warehouse the inward is booked to ───────────────────────
+
+@pytest.fixture
+def booked_pos(monkeypatch):
+    """Three partly received POs whose inward Warehouse differs from the
+    address, and the real site scope."""
+    monkeypatch.setattr(po_router, "hidden_sites_for", po_site_scope.hidden_sites_for)
+
+    async def add():
+        pool = await _pool()
+        try:
+            for txn, address, warehouse in (("TR-K", A185, "W202"),     # addressed A185, received at W202
+                                            ("TR-L", W202, "Eskimo"),   # addressed W202, received at Eskimo
+                                            ("TR-M", W202, "A-185")):   # addressed W202, received at A185
+                await pool.execute(
+                    "INSERT INTO po_header (transaction_no, entity, po_number, po_date, status, "
+                    "consignee_address, warehouse) "
+                    "VALUES ($1, 'cfpl', $1, '2026-11-24', 'partially received', $2, $3)",
+                    txn, address, warehouse)
+        finally:
+            await pool.close()
+    asyncio.run(add())
+
+
+def test_each_row_carries_the_site_its_inward_is_booked_to(booked_pos):
+    sites = {i.transaction_no: i.site for i in _list().items}
+    assert (sites["TR-K"], sites["TR-L"], sites["TR-M"]) == ("W202", "Eskimo", "A185")
+    assert sites["TR-A"] == "W202" and sites["TR-F"] is None   # nothing booked: the address
+
+
+def test_a_po_booked_to_the_users_warehouse_is_in_their_site_section(booked_pos):
+    assert sorted(_txns(_list(section="site", site="W202"))) == ["TR-A", "TR-B", "TR-H", "TR-K"]
+
+
+def test_a_po_booked_elsewhere_leaves_the_site_section(booked_pos):
+    assert sorted(_txns(_list(section="pending", site="W202"))) == ["TR-E", "TR-F", "TR-L", "TR-M"]
+
+
+def test_a_po_booked_to_another_warehouse_is_view_only_and_last(booked_pos):
+    resp = _list(W202_USER, section="pending", site="W202", all_sites=True)
+    assert _txns(resp)[-1] == "TR-M"
+    assert {i.transaction_no for i in resp.items if i.other_site} == {"TR-M"}
+    own = _list(W202_USER, section="site", site="W202", all_sites=True)
+    assert "TR-K" in _txns(own) and not any(i.other_site for i in own.items)
+
+
+def test_other_lists_leave_out_a_po_booked_to_another_warehouse(booked_pos):
+    txns = _txns(_list(W202_USER))
+    assert "TR-M" not in txns and {"TR-K", "TR-L"} <= set(txns)

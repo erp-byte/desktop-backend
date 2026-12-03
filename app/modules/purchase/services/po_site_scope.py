@@ -1,13 +1,17 @@
-"""Material In site scope: a receiving-desk user sees only the POs for their own
-warehouses.
+"""Material In site scope: a receiving-desk user acts only on the POs for their
+own warehouses.
 
 Applies to a user who is not an admin, has warehouses in their access
 (auth_user.allowed_warehouses), and does not hold the purchase_manager role.
-Such a user does not see a PO whose consignee address
-names a warehouse outside that access -- not in the PO lists, not opened by its
-transaction number, not to receive into. A PO whose address names no warehouse
-(none uploaded, or no plant code at its start) stays visible: it is no one
-site's, and every PO uploaded before the Consignee Address column has none.
+Such a user may look at a PO for a warehouse outside that access -- Material In
+lists it after their own (`all_sites`, 2026-12-02) and opens its articles and
+receipt summary -- but may not open its inward entry, receive into it or send
+its intimation, and the other PO lists leave it out. A PO's site is the
+Warehouse its inward is booked to, else the plant its consignee address names
+(consignee_site.po_site_key, 2026-12-03). A PO for no warehouse (nothing booked
+and no plant code at the start of its address, or booked to a cold store)
+counts as theirs: it is no one warehouse's, and every PO uploaded before the
+Consignee Address column has no address.
 
 Admins, the purchase team (who upload every site's POs) and users with no
 warehouse lock see every PO, as before. Sites compare as sites: a grant 'W-202'
@@ -22,13 +26,13 @@ from __future__ import annotations
 
 from app.core.sites import scope_keys, warehouse_sites
 from app.core.warehouse_scope import user_has_warehouse
-from app.modules.purchase.services.consignee_site import consignee_site_key
+from app.modules.purchase.services.consignee_site import po_site_key
 
 PURCHASE_TEAM_ROLE = "purchase_manager"
 
 
 async def hidden_sites_for(pool, user) -> list[str]:
-    """Site keys of the warehouses whose POs `user` may not see; [] for none.
+    """Site keys of the warehouses whose POs `user` may not act on; [] for none.
     Takes a connection only for the role check, when it is needed."""
     if user.is_admin or not user.allowed_warehouses:
         return []
@@ -44,7 +48,14 @@ async def hidden_sites_for(pool, user) -> list[str]:
     ])
 
 
-def address_hidden(address: str | None, hidden: list[str]) -> bool:
-    """True when the consignee address is for one of the `hidden` sites."""
-    key = consignee_site_key(address)
+def po_hidden(warehouse: str | None, address: str | None, hidden: list[str]) -> bool:
+    """True when the PO -- booked to `warehouse`, addressed to `address` -- is
+    for one of the `hidden` sites."""
+    key = po_site_key(warehouse, address)
     return bool(key) and key in hidden
+
+
+def row_hidden(row, hidden: list[str]) -> bool:
+    """po_hidden for a po_header row (a DB without the warehouse column: none)."""
+    warehouse = row["warehouse"] if "warehouse" in row.keys() else None
+    return po_hidden(warehouse, row["consignee_address"], hidden)

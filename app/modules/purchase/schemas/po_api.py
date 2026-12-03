@@ -149,6 +149,12 @@ class PoListItem(BaseModel):
     vendor_supplier_name: str | None = None
     consignee_address: str | None = None
     consignee_site: str | None = None     # plant the address is for: W202, A185, A68
+    # The site the PO is for: the Warehouse its inward is booked to, else
+    # consignee_site (consignee_site.po_site). Material In's Site column.
+    site: str | None = None
+    # For a warehouse outside the user's access (po_site_scope): open to look
+    # at, not to receive into. Set on the list only.
+    other_site: bool = False
     # Receiving status (services/receipt_match.py): pending, partially received,
     # fully received or extra received. Material In tags each row with it.
     status: str | None = None
