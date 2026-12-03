@@ -186,6 +186,9 @@ async def list_pos(
     vendor_supplier_name_contains: str | None = Query(None),
     narration_contains: str | None = Query(None),
     consignee_address_contains: str | None = Query(None),
+    # The list's search box: part of the PO number, the transaction number or
+    # an article (po_line.particulars), any case (po_query.build_where).
+    search: str | None = Query(None, max_length=100),
     # date range
     po_date_from: str | None = Query(None),
     po_date_to: str | None = Query(None),
@@ -239,6 +242,7 @@ async def list_pos(
         vendor_supplier_name_contains=vendor_supplier_name_contains,
         narration_contains=narration_contains,
         consignee_address_contains=consignee_address_contains,
+        search=search,
         po_date_from=po_date_from, po_date_to=po_date_to,
         gross_total_min=gross_total_min, gross_total_max=gross_total_max,
         total_amount_min=total_amount_min, total_amount_max=total_amount_max,

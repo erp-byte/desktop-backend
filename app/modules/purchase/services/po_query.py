@@ -6,6 +6,7 @@ WHERE-clause builder for the rich filter set:
     • ILIKE contains: po_number_contains, order_reference_no_contains,
       vendor_supplier_name_contains, narration_contains,
       consignee_address_contains
+    • search: PO number, transaction number or article (po_line.particulars)
     • Date range: po_date_from, po_date_to
     • Numeric ranges (_min/_max) on every monetary column
     • Visibility: include_deleted toggle
@@ -192,6 +193,21 @@ def build_where(
         v = filters.get(qparam)
         if v:
             _add(f"{col} ILIKE ${{i}}", f"%{v}%")
+
+    # The search box (Material In, PO Upload): part of the PO number, the
+    # transaction number or one of its articles, any case. The articles are an
+    # IN list, not a join, so a PO with two matching lines is still one row.
+    # Migration 145 gives each of the three columns a trigram index.
+    search = str(filters.get("search") or "").strip()
+    if search:
+        idx += 1
+        params.append(f"%{search}%")
+        conditions.append(
+            f"(po_header.po_number ILIKE ${idx}"
+            f" OR po_header.transaction_no ILIKE ${idx}"
+            f" OR po_header.transaction_no IN (SELECT l.transaction_no FROM po_line l"
+            f" WHERE l.particulars ILIKE ${idx}))"
+        )
 
     # Date range
     df = _parse_date(filters.get("po_date_from"), "po_date_from")
