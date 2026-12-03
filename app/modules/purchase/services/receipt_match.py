@@ -71,6 +71,9 @@ def line_match(row) -> dict:
         "received_weight": received_weight,
         "ordered_count": int(ordered_count) if ordered_count is not None else None,
         "received_count": received_count,
+        # False: no box has a Count typed in, so received_count is just the
+        # number of boxes (Material In shows "—" for it then).
+        "count_entered": counted is not None,
         "received_boxes": n_boxes,
         "weight_matched": weight_matched,
         "count_matched": count_matched,

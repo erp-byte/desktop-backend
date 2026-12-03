@@ -117,6 +117,11 @@ def test_each_line_carries_its_gross_weight():
     assert by_line[2]["received_gross_weight"] is None            # its box records no gross
 
 
+def test_each_line_says_whether_a_count_was_entered():
+    by_line = {l["line_number"]: l for l in _summary("TR-1")["lines"]}
+    assert by_line[1]["count_entered"] is False                   # no Count on its boxes
+
+
 def test_a_po_with_nothing_received_has_blank_details():
     s = _summary("TR-2")
     assert s["status"] == "pending" and set(s["receiving"].values()) == {None}

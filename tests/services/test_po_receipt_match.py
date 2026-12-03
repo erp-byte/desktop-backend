@@ -37,6 +37,13 @@ def test_counts_on_the_boxes_are_checked():
     assert full["matched"]
 
 
+def test_the_line_says_whether_a_count_was_entered_on_its_boxes():
+    """Material In shows the received count only when one was typed in."""
+    assert line(po_weight=20, pack_count=20, received_weight=20, boxes=2)["count_entered"] is False
+    assert line(po_weight=200, pack_count=100000, received_weight=200, counted=90000, boxes=90)["count_entered"] is True
+    assert line(po_weight=200, pack_count=10, received_weight=200, counted=0, boxes=1)["count_entered"] is True
+
+
 def test_no_ordered_weight_falls_back_to_the_box_count():
     assert not line(po_weight=None, pack_count=10, boxes=8)["matched"]
     assert line(po_weight=None, pack_count=10, boxes=10)["matched"]
