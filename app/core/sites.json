@@ -127,6 +127,16 @@
       "aliases": ["Eskimo Cold"]
     },
     {
+      "canonical": "PM Cold Storage",
+      "kind": "cold",
+      "company": "cfpl",
+      "grant_code": "PM Cold",
+      "display": "PM Cold Storage",
+      "address": "",
+      "destination": true,
+      "aliases": []
+    },
+    {
       "canonical": "Cold Storage",
       "kind": "cold",
       "company": null,

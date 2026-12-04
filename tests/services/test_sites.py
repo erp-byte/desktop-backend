@@ -63,7 +63,7 @@ def test_no_key_belongs_to_two_sites_and_no_alias_is_redundant():
 def test_every_row_is_well_formed():
     assert [r["canonical"] for r in TABLE] == [
         "W202", "A185", "A101", "A68", "F53", "Unazo", "Rishi", "Savla D-39", "Savla D-514",
-        "Savla Bond", "Supreme", "Eskimo", "Cold Storage", "Dev Int",
+        "Savla Bond", "Supreme", "Eskimo", "PM Cold Storage", "Cold Storage", "Dev Int",
     ]
     for row in TABLE:
         assert set(row) == {"canonical", "kind", "company", "grant_code", "display",
@@ -246,10 +246,22 @@ def test_scope_keys_bound_into_the_norm_any_clause_match_every_stored_spelling()
 
 def test_lists():
     assert S.warehouse_sites() == ["W202", "A185", "A101", "A68", "F53", "Unazo"]
-    assert S.cold_sites() == ["Rishi", "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo"]
+    assert S.cold_sites() == ["Rishi", "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo",
+                              "PM Cold Storage"]
     assert S.to_sites() == S.warehouse_sites() + S.cold_sites()
     assert S.grantable_codes() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "Rishi", "D-39", "D-514",
-                                   "Savla Bond", "Supreme", "Eskimo"]
+                                   "Savla Bond", "Supreme", "Eskimo", "PM Cold"]
+
+
+def test_pm_cold_storage():
+    """Added 2026-12-04. Its grant code is 'PM Cold', the warehouse code the cold-storage loads give its
+    Stock Take rows (Stock Take matches grants to rows by that code), so a user granted it sees them."""
+    for raw in ("PM Cold Storage", "PM Cold", "pm cold", "PM-COLD"):
+        assert S.canonical_site(raw) == "PM Cold Storage", raw
+        assert S.is_cold_site(raw) and S.cold_company(raw) == "cfpl", raw
+    assert S.display_site("PM Cold") == "PM Cold Storage" and S.site_address("PM Cold Storage") == ""
+    assert not S.same_site("PM Cold Storage", "Cold Storage")
+    assert "PM Cold Storage" in S.to_sites() and "PM Cold" in S.grantable_codes()
 
 
 def test_cold_storage_is_in_no_list():
