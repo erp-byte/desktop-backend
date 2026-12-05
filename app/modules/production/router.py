@@ -9415,6 +9415,9 @@ class BoxScanRequest(BaseModel):
     required so the box can still be stored with operator-entered detail."""
     code:         str
     source_type:  Literal["po", "sfg"] | None = None
+    # The transaction on the sticker's QR, when it has one: matches the box on it,
+    # and finds the ERP PO's copy of an IMS box (whose sticker carries the IMS one).
+    transaction_no: str | None = Field(default=None, max_length=100)
     article:      str | None = None
     net_weight:   float | None = None
     gross_weight: float | None = None
@@ -9497,6 +9500,7 @@ async def create_box_scan(
             job_card_id=job_card_id,
             code=body.code,
             source_type=body.source_type,
+            transaction_no=body.transaction_no,
             article=body.article,
             net_weight=body.net_weight,
             gross_weight=body.gross_weight,

@@ -27,9 +27,12 @@ free Box #, from the per-job-card counter Stores and the WIP boxes share.
 """
 from __future__ import annotations
 
+import json
+
 from app.core.helpers import insert_with_pk_retry, new_short_time_id
 from app.modules.customer_returns.services.approval_service import carton_refusal
 from app.modules.production.services.box_identify_service import identify_box
+from app.modules.production.services.ims_box_copy import find_copies
 
 
 # Which request — and so which job card — Stores sent the box for, and what Stores
@@ -150,18 +153,64 @@ def _box_from_stores(code: str, stores: dict) -> dict:
     }
 
 
-async def _resolve_box(conn, code: str, source_hint: str | None) -> dict | None:
-    """Resolve a scanned code to its source box.
+_PO_SQL = (
+    "SELECT b.box_id, b.transaction_no, b.net_weight, b.gross_weight, "
+    "       b.count, l.sku_name "
+    "FROM   po_box b "
+    "LEFT   JOIN po_line l ON l.transaction_no = b.transaction_no "
+    "                     AND l.line_number    = b.line_number "
+    "WHERE  b.box_id = $1 AND ($2::text IS NULL OR b.transaction_no = $2)"
+)
 
-    Tries SFG (sfg_box.carton_id) then PO/RM (po_box.box_id) unless `source_hint`
+
+def _po_box(row) -> dict:
+    return {
+        "source_type": "po",
+        "sfg_box_id": None,
+        "transaction_no": row["transaction_no"],
+        "box_id": row["box_id"],
+        "batch_id": None,
+        "article": row["sku_name"],
+        "net_weight": row["net_weight"],
+        "gross_weight": row["gross_weight"],
+        "count": row["count"],
+    }
+
+
+async def _ims_copy(conn, code: str, tx: str) -> dict | None:
+    """The ERP PO's copy of the IMS box this sticker names (ims_box_copy), recorded
+    under the id on the sticker; an ambiguity refusal when it names two."""
+    rows = await find_copies(conn, code, tx)
+    if len(rows) > 1:
+        return {"error": "ambiguous_box", "code": code, "tables": ["po_box"]}
+    return {**_po_box(rows[0]), "box_id": code} if rows else None
+
+
+async def _resolve_box(conn, code: str, source_hint: str | None,
+                       transaction_no: str | None = None) -> dict | None:
+    """Resolve a scanned code to its box in the ERP's own tables.
+
+    With the sticker's transaction: po_box on (box id, transaction), then the ERP
+    copy of an IMS box (the sticker carries the IMS transaction, not the PO's),
+    then sfg_box. A box id alone: sfg_box (carton_id), then po_box. `source_hint`
     pins one side. Returns a dict with the source columns + the box's stored
-    article/weights, or None when the code matches no known box.
+    article/weights, an {"error": "ambiguous_box"} refusal, or None when no ERP
+    table holds the box (the caller then searches the other tables).
     """
     code = (code or "").strip()
     if not code:
         return None
+    tx = (transaction_no or "").strip() or None
     want_sfg = source_hint in (None, "sfg")
     want_po = source_hint in (None, "po")
+
+    if want_po and tx:
+        po = await conn.fetchrow(_PO_SQL, code, tx)
+        if po:
+            return _po_box(po)
+        copy = await _ims_copy(conn, code, tx)
+        if copy:
+            return copy
 
     if want_sfg:
         sfg = await conn.fetchrow(
@@ -182,28 +231,10 @@ async def _resolve_box(conn, code: str, source_hint: str | None) -> dict | None:
                 "count": sfg["units"],
             }
 
-    if want_po:
-        po = await conn.fetchrow(
-            "SELECT b.box_id, b.transaction_no, b.net_weight, b.gross_weight, "
-            "       b.count, l.sku_name "
-            "FROM   po_box b "
-            "LEFT   JOIN po_line l ON l.transaction_no = b.transaction_no "
-            "                     AND l.line_number    = b.line_number "
-            "WHERE  b.box_id = $1",
-            code,
-        )
+    if want_po and not tx:
+        po = await conn.fetchrow(_PO_SQL, code, None)
         if po:
-            return {
-                "source_type": "po",
-                "sfg_box_id": None,
-                "transaction_no": po["transaction_no"],
-                "box_id": po["box_id"],
-                "batch_id": None,
-                "article": po["sku_name"],
-                "net_weight": po["net_weight"],
-                "gross_weight": po["gross_weight"],
-                "count": po["count"],
-            }
+            return _po_box(po)
 
     return None
 
@@ -229,14 +260,18 @@ def ambiguous_box_message(result: dict) -> str:
 
 async def scan_box(conn, *, job_card_id: int, code: str,
                    source_type: str | None = None,
+                   transaction_no: str | None = None,
                    article: str | None = None,
                    net_weight=None, gross_weight=None, count=None,
                    scanned_by: str | None = None) -> dict:
     """Upsert a box scan against a job card.
 
-    The scanned code is resolved WIDELY: first po_box / sfg_box (which also
-    carries the SFG batch), then — via the universal box-identify — the legacy
-    warehouse / cold tables. When it resolves anywhere, the article + weights
+    The scanned code is resolved WIDELY: first the ERP's own tables, po_box /
+    sfg_box (which also carries the SFG batch) and the ERP copy of an IMS box
+    (``transaction_no`` is the one on the sticker; see _resolve_box), then — via
+    the universal box-identify — the other warehouse / cold tables. A copy is
+    recorded under the id on the sticker with the ERP PO's transaction and article.
+    When it resolves anywhere, the article + weights
     are auto-filled (a client-supplied value still wins). When it resolves
     NOWHERE, the box is still stored using the operator-entered ``article``
     (required) + weights/count, so any physical box can be recorded. A customer
@@ -297,13 +332,17 @@ async def scan_box(conn, *, job_card_id: int, code: str,
 
     entered = (article or "").strip() or None
 
-    # po_box / sfg_box first (fast, carries the SFG batch); then widen to the
-    # legacy warehouse/cold tables the universal identify covers.
-    box = await _resolve_box(conn, code, source_type)
+    # The ERP's tables first (fast, carries the SFG batch); then widen to the
+    # other warehouse/cold tables the universal identify covers.
+    tx = (transaction_no or "").strip() or None
+    box = await _resolve_box(conn, code, source_type, tx)
+    if box is not None and box.get("error"):
+        return box
     if box is None and stores:
         box = _box_from_stores(code, stores)  # Stores already resolved it; skip the wide search
     if box is None:
-        ident = await identify_box(conn, code)
+        # With the sticker's transaction, so the other tables match on it too.
+        ident = await identify_box(conn, json.dumps({"tx": tx, "bi": code}) if tx else code)
         if ident.get("ambiguous"):
             # The scan matched the same id in more than one table. box_id is in no
             # unique key and its 8-digit base repeats about every 27.7 hours, so

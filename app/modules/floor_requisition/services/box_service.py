@@ -41,6 +41,7 @@ from app.modules.floor_requisition import rules
 from app.modules.floor_requisition.services.requisition_service import RequisitionError, _load
 from app.modules.customer_returns.services.approval_service import carton_refusal
 from app.modules.production.services.box_identify_service import identify_box
+from app.modules.production.services.ims_box_copy import find_copies
 
 MAX_PRINT = 500
 MAX_PAGE_SIZE = 100
@@ -247,13 +248,32 @@ async def _from_po(conn, code: str, tx: Optional[str]) -> Optional[dict[str, Any
             "net_weight": r["net_weight"], "gross_weight": r["gross_weight"], "count": r["count"]}
 
 
+async def _from_ims_copy(conn, code: str, tx: Optional[str]) -> Optional[dict[str, Any]]:
+    """The ERP PO's copy of the IMS box this sticker names (ims_box_copy): its
+    sticker carries the IMS transaction, so _from_po misses it. Sent under the id
+    on the sticker, with the PO's transaction and article."""
+    rows = await find_copies(conn, code, tx)
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise _ambiguous(code, ["po_box"])
+    r = rows[0]
+    return {"box_code": code, "box_table": "po_box", "transaction_no": r["transaction_no"],
+            "article": r["sku_name"], "lot_number": r["lot_number"],
+            "net_weight": r["net_weight"], "gross_weight": r["gross_weight"], "count": r["count"]}
+
+
 async def resolve_box(conn, raw: str) -> dict[str, Any]:
     """What a scanned label is: {box_code, box_table, transaction_no, article,
-    lot_number, net_weight, gross_weight, count}, or a refusal."""
+    lot_number, net_weight, gross_weight, count}, or a refusal.
+
+    The ERP's own tables first: with the label's transaction, po_box on it, then the
+    ERP copy of an IMS box, then sfg_box; a bare id, sfg_box then po_box. Only a box
+    none of them holds goes on to the other tables (identify_box)."""
     code, tx = parse_label(raw)
     if not code:
         raise RequisitionError(400, "no_box_id", "That QR has no box id.")
-    for find in ((_from_po, _from_sfg) if tx else (_from_sfg, _from_po)):
+    for find in ((_from_po, _from_ims_copy, _from_sfg) if tx else (_from_sfg, _from_po)):
         box = await find(conn, code, tx)
         if box:
             return box
