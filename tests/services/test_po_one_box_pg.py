@@ -235,6 +235,26 @@ def test_full_save_after_single_saves_appends_the_rest(db):
     assert q(db, "SELECT count(*) AS n FROM inventory_batch") == [{"n": 3}]
 
 
+def test_the_add_boxes_reply_names_each_new_box_by_its_client_key(db, monkeypatch):
+    """Print on a new section saves first, then labels its boxes with the ids the
+    save made: the page finds them in this reply by the key it sent with each box."""
+    from app.modules.purchase.schemas.header import POHeaderOut
+    from app.modules.purchase.services import queries
+    monkeypatch.setattr(PR, "fetch_po_details", queries.fetch_po_details)
+    monkeypatch.setattr(PR, "POHeaderOut", POHeaderOut)
+    body = PR.AddSectionsRequest(sections=[PR.SectionInput(
+        line_number=1, box_count=2, lot_number="L1", client_key="sec-P",
+        manufacturing_date="2026-12-01", expiry_date="2027-06-01",
+        boxes=[PR.BoxInput(box_id=f"00000000-{n}", box_number=n, net_weight=10, client_key=f"sec-P:{n}")
+               for n in (1, 2)],
+    )])
+    [sec] = add_sections(db, body).lines[0].sections
+    in_reply = {b.client_key: b.box_id for b in sec.boxes}
+    stored = {r["client_key"]: r["box_id"] for r in q(db, "SELECT client_key, box_id FROM po_box")}
+    assert in_reply == stored and sorted(in_reply) == ["sec-P:1", "sec-P:2"]
+    assert (sec.manufacturing_date, sec.expiry_date) == ("2026-12-01", "2027-06-01")
+
+
 def test_add_boxes_panel_still_appends_after_the_last_box(db):
     a, _ = create(db, **DRAFT, box_number=1, client_key="k1")
     create(db, **DRAFT, box_number=2, client_key="k2")

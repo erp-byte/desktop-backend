@@ -178,6 +178,7 @@ def build_po_detail(header, lines, sections_by_line, boxes_by_line_section, sect
                         "gross_weight": _float_or_none(b.get("gross_weight")),
                         "lot_number": b.get("lot_number"),
                         "count": int(b["count"]) if b.get("count") is not None else None,
+                        "client_key": b.get("client_key"),
                     }
                     for b in section_boxes
                 ],

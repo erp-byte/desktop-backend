@@ -15,3 +15,6 @@ class BoxOut(BaseModel):
     gross_weight: Decimal3 = None
     lot_number: str | None = None
     count: int | None = None
+    # The key the page sent with the box when it saved it; the page finds the box
+    # ids a save just made by it (Material In prints right after saving).
+    client_key: str | None = None
