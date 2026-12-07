@@ -24,6 +24,7 @@ from app.modules.purchase.schemas import (
 from app.modules.purchase.schemas.box import BoxOut
 from app.modules.purchase.services.ingest import ingest_po_book
 from app.modules.purchase.services.po_site_scope import hidden_sites_for, row_hidden
+from app.modules.purchase.services import stock_take_sync
 from app.modules.purchase.services.receipt_match import (
     BOX_LOCK_SQL as _BOX_LOCK_SQL,
     refresh_receiving_status as _refresh_receiving_status,
@@ -1260,11 +1261,14 @@ async def stores_update_boxes(request: Request, transaction_no: str, body: Updat
             await _book_missing_inward_batches(conn, existing, transaction_no, box_ids)
             await _refresh_receiving_status(conn, transaction_no)
 
+    # The boxes are saved and committed. Now, in the same Save, bring Stock Take up
+    # to date for this PO (never raises: Stock Take can't fail the box save).
+    stock_take = await stock_take_sync.sync_after_save(pool, transaction_no, user)
     updated = await pool.fetchrow(
         "SELECT * FROM po_header WHERE transaction_no = $1", transaction_no
     )
     details = await fetch_po_details(pool, [transaction_no], [updated])
-    return POHeaderOut(**details[0])
+    return POHeaderOut(**details[0], stock_take=stock_take)
 
 
 # ---------------------------------------------------------------------------
@@ -1637,11 +1641,14 @@ async def stores_add_boxes(request: Request, transaction_no: str, body: AddSecti
                 )
             await _refresh_receiving_status(conn, transaction_no)
 
+    # The boxes are saved and committed. Now, in the same Save, bring Stock Take up
+    # to date for this PO (never raises: Stock Take can't fail the box save).
+    stock_take = await stock_take_sync.sync_after_save(pool, transaction_no, user)
     updated = await pool.fetchrow(
         "SELECT * FROM po_header WHERE transaction_no = $1", transaction_no
     )
     details = await fetch_po_details(pool, [transaction_no], [updated])
-    return POHeaderOut(**details[0])
+    return POHeaderOut(**details[0], stock_take=stock_take)
 
 
 # ---------------------------------------------------------------------------

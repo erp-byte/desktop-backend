@@ -49,3 +49,6 @@ class POHeaderOut(BaseModel):
     total_lines: int = 0
     total_boxes: int = 0
     lines: list[POLineOut] = []
+    # Set by the Material In box saves (PUT/POST /{txn}/boxes): what they posted to
+    # Stock Take, or why nothing was (stock_take_sync.sync_after_save).
+    stock_take: dict | None = None
