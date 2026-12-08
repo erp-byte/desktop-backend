@@ -210,3 +210,16 @@ calls, and they supersede the text above where the two differ.
   FG in Stock Take). The page says so.
 - **Stock Take read** is `latest_stock_service.fetch_item_totals`, a SELECT
   over the stock page's own `merged` CTE, keeping `k_stock = 'Fresh Stock'`.
+
+## Added 2026-12-08: total to order and Excel download (user's request)
+
+- **Total:** the summary carries `needed_kg`, `in_stock_kg`, `on_order_kg`,
+  `to_order_kg`, each added over the RM rows. To order adds each RM's own
+  shortfall, so one RM's spare stock never lowers another's. The "RM to
+  order" tile shows the kg; the By material table has a total row over the
+  rows shown (with a search, the rows found).
+- **Excel:** `GET /api/v1/so/demand/export?company=&so_type=` (so:view),
+  built by `services/demand_xlsx.py`, named `RM to order [CO] [SO type]
+  dd.mm.yyyy.xlsx`. Sheets: *RM to order* (the page's rows, To order as
+  `=MAX(0,B-C-D)` and a SUM total row, so a corrected figure recalculates;
+  FG articles left out of the total named under it), *RM by FG*, *Not costed*.

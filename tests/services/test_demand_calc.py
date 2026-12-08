@@ -258,3 +258,18 @@ def test_the_summary_adds_up():
     assert (s["fg_articles"], s["so_lines"], s["pending_kg"], s["fg_stock_used_kg"], s["to_make_kg"]) == (2, 2, 105, 10, 95)
     assert (s["materials"], s["materials_to_order"]) == (1, 1)
     assert out["threshold"] == D.name_match.THRESHOLD
+
+
+def test_the_summary_totals_the_rm_kg():
+    # Almond: need 20, 50 in stock -> 0 to order (its spare 30 kg does not
+    # lower Cashew's). Cashew: need 80, 30 on order -> 50 to order.
+    b = bom(1, "Mix", [("Almond 27/30", "rm", 0.2, 0), ("Cashew W320", "rm", 0.8, 0)])
+    out = build([row(1, "Mix", 100)], boms=[b],
+                stock_items=[stock("Almond 27/30", 50)], pos=[po("Cashew W320", 30)])
+    s = out["summary"]
+    assert (s["needed_kg"], s["in_stock_kg"], s["on_order_kg"], s["to_order_kg"]) == (100, 50, 30, 50)
+
+
+def test_the_summary_totals_are_zero_with_nothing_pending():
+    s = build([])["summary"]
+    assert (s["needed_kg"], s["in_stock_kg"], s["on_order_kg"], s["to_order_kg"]) == (0, 0, 0, 0)

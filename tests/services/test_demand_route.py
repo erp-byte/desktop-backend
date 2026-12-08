@@ -52,3 +52,29 @@ def test_an_unknown_filter_is_a_400(monkeypatch, params):
     with pytest.raises(HTTPException) as e:
         _call(monkeypatch, **params)
     assert e.value.status_code == 400
+
+
+def test_the_export_is_an_xlsx_named_for_the_filters(monkeypatch):
+    import io
+
+    from openpyxl import load_workbook
+    seen = {}
+
+    async def fake(conn, *, company, so_type):
+        seen.update(company=company, so_type=so_type)
+        return {"notes": [], "summary": {}, "materials": [], "fgs": [], "threshold": 0.86}
+    monkeypatch.setattr(so_router.demand, "fetch_demand", fake)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=_Pool())))
+    res = asyncio.run(so_router.export_demand(req, user=SimpleNamespace(), company="cdpl", so_type="customer"))
+    assert seen == {"company": "CDPL", "so_type": "customer"}
+    assert res.media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert 'filename="RM to order CDPL Customer SOs ' in res.headers["content-disposition"]
+    assert res.headers["x-total-rows"] == "0"
+    assert load_workbook(io.BytesIO(res.body)).sheetnames == ["RM to order", "RM by FG", "Not costed"]
+
+
+def test_the_export_checks_the_filters_too(monkeypatch):
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=_Pool())))
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(so_router.export_demand(req, user=SimpleNamespace(), company="XYZ", so_type="all"))
+    assert e.value.status_code == 400

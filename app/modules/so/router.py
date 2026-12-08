@@ -48,7 +48,7 @@ from app.modules.so.services.sales_invoices import (
     process_sales_invoices,
     save_sales_invoices,
 )
-from app.modules.so.services import demand, pending_orders
+from app.modules.so.services import demand, demand_xlsx, pending_orders
 
 logger = logging.getLogger(__name__)
 
@@ -211,15 +211,43 @@ async def get_demand(request: Request, company: str = Query(""), so_type: str = 
     through the active BOM) against Stock Take Fresh Stock and open POs, and
     what is left to order. Names are matched by cosine similarity and every
     match is returned with its score. Read-only; no money in it."""
+    company = _demand_filters(company, so_type)
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        out = await demand.fetch_demand(conn, company=company, so_type=so_type)
+    return {"as_of": _ist_today(), "company": company, "so_type": so_type, **out}
+
+
+@router.get("/demand/export")
+async def export_demand(request: Request, company: str = Query(""), so_type: str = Query("all"),
+                        user=Depends(require_permission("so", action="view"))):
+    """The Demand page as Excel: RM to order with a total row, RM by FG, and
+    the FG articles left out of the total (demand_xlsx)."""
+    company = _demand_filters(company, so_type)
+    today = _ist_today()
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        out = await demand.fetch_demand(conn, company=company, so_type=so_type)
+    body = demand_xlsx.demand_xlsx(out, as_of=today, company=company, so_type=so_type)
+    return Response(
+        content=body,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{demand_xlsx.file_name(today, company, so_type)}"',
+            # Both listed in main.py's CORS expose_headers.
+            "X-Total-Rows": str(len(out["materials"])),
+        },
+    )
+
+
+def _demand_filters(company: str, so_type: str) -> str:
+    """The Demand filters checked; returns the company upper-cased ('' = all)."""
     company = (company or "").strip().upper()
     if company not in ("", "CFPL", "CDPL"):
         raise HTTPException(status_code=400, detail="company must be CFPL, CDPL or empty")
     if so_type not in demand.SO_TYPES:
         raise HTTPException(status_code=400, detail="so_type must be all, customer or internal")
-    pool = request.app.state.db_pool
-    async with pool.acquire() as conn:
-        out = await demand.fetch_demand(conn, company=company, so_type=so_type)
-    return {"as_of": _ist_today(), "company": company, "so_type": so_type, **out}
+    return company
 
 
 @router.get("/pending-orders/export")

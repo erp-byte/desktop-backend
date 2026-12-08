@@ -411,6 +411,12 @@ def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_li
             "not_costed_kg": _r3(sum(f["to_make_kg"] for f in not_costed)),
             "materials": len(out_materials),
             "materials_to_order": sum(1 for m in out_materials if m["to_order_kg"] > 0),
+            # kg over every RM row; to_order_kg adds the rows' own figures, so
+            # one RM's spare stock never lowers another's.
+            "needed_kg": _r3(sum(m["needed_kg"] for m in out_materials)),
+            "in_stock_kg": _r3(sum(m["in_stock_kg"] for m in out_materials)),
+            "on_order_kg": _r3(sum(m["on_order_kg"] for m in out_materials)),
+            "to_order_kg": _r3(sum(m["to_order_kg"] for m in out_materials)),
             "sfg_map": sfg_rows is not None,
         },
         "materials": out_materials,
