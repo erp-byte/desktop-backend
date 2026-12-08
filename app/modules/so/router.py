@@ -48,7 +48,7 @@ from app.modules.so.services.sales_invoices import (
     process_sales_invoices,
     save_sales_invoices,
 )
-from app.modules.so.services import pending_orders
+from app.modules.so.services import demand, pending_orders
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +201,25 @@ async def get_pending_orders(request: Request, user=Depends(require_permission("
             for r in pending_orders.pending_rows(lines, dispatches, plans, today, include_dispatched=True)]
     return {"as_of": today, "columns": columns, "sees_cost": shows_cost,
             "so_lines": len(lines), "invoices": invoices, "rows": rows}
+
+
+@router.get("/demand")
+async def get_demand(request: Request, company: str = Query(""), so_type: str = Query("all"),
+                     user=Depends(require_permission("so", action="view"))):
+    """The Demand page: for the SO lines still pending, the RM their FGs need
+    (FG stock, then the FG's canonical SFG stock, taken off first; the rest
+    through the active BOM) against Stock Take Fresh Stock and open POs, and
+    what is left to order. Names are matched by cosine similarity and every
+    match is returned with its score. Read-only; no money in it."""
+    company = (company or "").strip().upper()
+    if company not in ("", "CFPL", "CDPL"):
+        raise HTTPException(status_code=400, detail="company must be CFPL, CDPL or empty")
+    if so_type not in demand.SO_TYPES:
+        raise HTTPException(status_code=400, detail="so_type must be all, customer or internal")
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        out = await demand.fetch_demand(conn, company=company, so_type=so_type)
+    return {"as_of": _ist_today(), "company": company, "so_type": so_type, **out}
 
 
 @router.get("/pending-orders/export")

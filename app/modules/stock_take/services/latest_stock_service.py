@@ -845,6 +845,34 @@ async def fetch_stock_by_place(
     ], q["applied"]
 
 
+async def fetch_item_totals(conn: asyncpg.Connection) -> Optional[list[dict[str, Any]]]:
+    """Fresh Stock per article over every warehouse and floor: [{name, type, kg}].
+
+    The same figure the stock page shows for each article (counts netted against
+    the adjustments since each place's own count), with Off Grade/Rejection left
+    out by its stock type rather than by a filter, so every place's count day is
+    resolved exactly as on the page. Read by the SO Demand page. None when the
+    Stock Take tables are not on this database.
+    """
+    q = _stock_sql(as_of=None, adjusted_only=False, by_place=False, filters={})
+    try:
+        rows = await conn.fetch(
+            q["ctes"] + """
+            SELECT item_name, item_type, total_weight
+              FROM merged
+             WHERE k_stock = 'Fresh Stock'
+             ORDER BY item_name
+            """,
+            *q["params"],
+        )
+    except _MISSING_SCHEMA as exc:
+        log.warning("stock_take: %s unavailable — no item totals (%s: %s)",
+                    ENTRIES_TABLE, type(exc).__name__, exc)
+        return None
+    return [{"name": r["item_name"], "type": r["item_type"], "kg": float(r["total_weight"] or 0)}
+            for r in rows]
+
+
 async def fetch_filter_options(conn: asyncpg.Connection) -> dict[str, list[str]]:
     """Distinct values for the console's filter controls, built from live data.
 
