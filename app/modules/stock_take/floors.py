@@ -35,6 +35,10 @@ FLOORS_BY_WAREHOUSE: dict[str, list[str]] = {
         "FG store", "FFS Packing Area",
         "A185 Stores", "A185 Stores Rack", "A185 Cold",
     ],
+    # Added 2026-12-10: the CFPL Jaipur unit, one floor. Keyed by the code
+    # normalise_warehouse makes of its grant code "CFPL Jaipur" (upper case,
+    # '-' dropped), which is how every lookup here reaches it.
+    "CFPL JAIPUR": ["Production"],
 }
 
 

@@ -67,6 +67,16 @@
       "aliases": []
     },
     {
+      "canonical": "CFPL Jaipur",
+      "kind": "warehouse",
+      "company": null,
+      "grant_code": "CFPL Jaipur",
+      "display": "CFPL Jaipur",
+      "address": "",
+      "destination": true,
+      "aliases": ["Jaipur"]
+    },
+    {
       "canonical": "Rishi",
       "kind": "cold",
       "company": "cdpl",
