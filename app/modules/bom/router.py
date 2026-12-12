@@ -65,7 +65,9 @@ def _status_for(err: str) -> int:
 @router.get("/aggregate")
 async def list_bom_aggregate(
     request: Request,
-    search: Optional[str] = Query(None, description="FG SKU / customer / group / bom id"),
+    search: Optional[str] = Query(
+        None, description="Words in any order, each matched in FG SKU / customer / "
+                          "group / sub-group / bom id or a line's material"),
     entity: Optional[str] = Query(None, description="cfpl or cdpl"),
     item_group: Optional[str] = Query(None),
     customer_name: Optional[str] = Query(None),

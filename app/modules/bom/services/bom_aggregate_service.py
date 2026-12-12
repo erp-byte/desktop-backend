@@ -131,9 +131,67 @@ LEFT JOIN LATERAL (
     WHERE pr.bom_id = h.bom_id
 ) r ON TRUE
 WHERE {where}
-ORDER BY h.fg_sku_name ASC, h.version DESC, h.bom_id ASC
+ORDER BY {order}h.fg_sku_name ASC, h.version DESC, h.bom_id ASC
 LIMIT ${limit_idx} OFFSET ${offset_idx}
 """
+
+# ── Search box ───────────────────────────────────────────────────────────────
+# The box is typed as WORDS, not as a phrase. It used to be one ILIKE pattern,
+# so "moon banana", "noice laddoo" or "ccd jaggery" found nothing (checked on
+# RDS 12 Dec 2026): those words are not adjacent in "Moon Freeze Banana Date
+# Fruit Bar - 45 Gm". Now every word must appear somewhere, in any order: in
+# the BOM's own fields, or in a material on one of its lines (so "dried banana"
+# finds the BOMs that use it). str.split() also splits on NBSP, which 21 stored
+# FG names carry between words.
+#
+# Each word is one bind parameter, so the search patterns are always $1..$N:
+# search is the FIRST filter _build_filters appends, and _search_order relies
+# on that to rank without a second set of parameters.
+_MAX_SEARCH_WORDS = 12  # a pasted full FG name is ~10; caps the predicate size
+
+_HEADER_MATCH = ("(h.fg_sku_name ILIKE ${i} OR h.customer_name ILIKE ${i}"
+                 " OR h.item_group ILIKE ${i} OR h.sub_group ILIKE ${i}"
+                 " OR h.bom_id::text ILIKE ${i})")
+_MATERIAL_MATCH = ("EXISTS (SELECT 1 FROM bom_line s_bl WHERE s_bl.bom_id = h.bom_id"
+                   " AND s_bl.material_sku_name ILIKE ${i})")
+
+
+def _search_words(search) -> list[str]:
+    return (search or "").split()[:_MAX_SEARCH_WORDS]
+
+
+def _like_pattern(word: str) -> str:
+    """Substring pattern with the word's own LIKE wildcards escaped (backslash
+    is LIKE's default escape), so "100%" or "raw_cashew" match literally."""
+    esc = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{esc}%"
+
+
+def _search_phrase(search) -> str | None:
+    """The typed words re-joined by single spaces, as a substring pattern, or
+    None without a search. Bound ONLY on the page query (after LIMIT/OFFSET):
+    the count query never references it, and an unreferenced bind parameter is
+    an error in Postgres."""
+    words = _search_words(search)
+    return _like_pattern(" ".join(words)) if words else None
+
+
+def _search_order(search, phrase_idx: int) -> str:
+    """ORDER BY prefix, empty without a search. Three tiers:
+      1. the FG name holds the typed phrase (spaces collapsed) -- what the old
+         one-pattern search returned, so "45 gm" still lists "... - 45 Gm"
+         first even though "45" also matches every "450gm";
+      2. the BOM's OWN fields hold every word;
+      3. found only through a material on a line.
+    COALESCE because a NULL customer/sub-group makes the OR NULL, and NULLs
+    sort FIRST under DESC."""
+    n = len(_search_words(search))
+    if not n:
+        return ""
+    own = " AND ".join(_HEADER_MATCH.format(i=i) for i in range(1, n + 1))
+    return (f"COALESCE(regexp_replace(h.fg_sku_name, '\\s+', ' ', 'g')"
+            f" ILIKE ${phrase_idx}, FALSE) DESC, "
+            f"COALESCE(({own}), FALSE) DESC, ")
 
 # The count MUST see byte-identical predicates and byte-identical params to the
 # page query, or "3 of 47" would be a lie. Every filter below is a predicate on
@@ -159,13 +217,11 @@ def _build_filters(*, search, entity, item_group, customer_name, is_active,
     params = []
     idx = 1
 
-    if search:
-        conditions.append(
-            f"(h.fg_sku_name ILIKE ${idx} OR h.customer_name ILIKE ${idx}"
-            f" OR h.item_group ILIKE ${idx} OR h.sub_group ILIKE ${idx}"
-            f" OR h.bom_id::text ILIKE ${idx})"
-        )
-        params.append(f"%{search}%")
+    # Must stay the first filter: _search_order ranks on $1..$N (see above).
+    for word in _search_words(search):
+        conditions.append(f"({_HEADER_MATCH.format(i=idx)}"
+                          f" OR {_MATERIAL_MATCH.format(i=idx)})")
+        params.append(_like_pattern(word))
         idx += 1
     if entity:
         conditions.append(f"h.entity = ${idx}")
@@ -226,9 +282,12 @@ async def list_bom_aggregate(conn, *, search=None, entity=None, item_group=None,
     total = await conn.fetchval(_COUNT_SQL.format(where=where), *params)
     total = total or 0
 
+    phrase = _search_phrase(search)
     rows = await conn.fetch(
-        _AGGREGATE_SQL.format(where=where, limit_idx=idx, offset_idx=idx + 1),
+        _AGGREGATE_SQL.format(where=where, order=_search_order(search, idx + 2),
+                              limit_idx=idx, offset_idx=idx + 1),
         *params, page_size, (page - 1) * page_size,
+        *([phrase] if phrase else []),
     )
 
     return {

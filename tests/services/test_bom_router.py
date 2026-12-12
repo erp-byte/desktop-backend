@@ -497,9 +497,12 @@ def test_filters_reach_sql_as_bind_params_never_as_text(client_with):
     assert res.status_code == 200
 
     sql, args = conn.only("bom_header", "LIMIT")
-    for hostile in (injected, "cfpl", "NUTS", "BigBasket"):
+    for hostile in (injected, "ACME'", "DROP", "cfpl", "NUTS", "BigBasket"):
         assert hostile not in sql, "user input was interpolated into the SQL text"
-    assert f"%{injected}%" in args
+    # The search box binds one pattern PER WORD (words match in any order), with
+    # LIKE wildcards in the input escaped.
+    words = ["%ACME';%", "%DROP%", "%TABLE%", r"%bom\_header;%", "%--%"]
+    assert list(args[:5]) == words
     # entity is an exact match (a fixed cfpl|cdpl enum, not free text), but
     # item_group and customer_name are free-text boxes and so bind as
     # case-insensitive SUBSTRING patterns -- an exact match there returns an
@@ -513,8 +516,9 @@ def test_filters_reach_sql_as_bind_params_never_as_text(client_with):
 
     # Every filter is a $N predicate on the header (or a correlated EXISTS),
     # so the placeholders stay contiguous and end with LIMIT/OFFSET.
-    assert "LIMIT $6 OFFSET $7" in sql
-    assert len(args) == 7
+    assert "LIMIT $10 OFFSET $11" in sql
+    # ...then the whole typed phrase as $12, used only to rank the page.
+    assert len(args) == 12 and args[-1] == r"%ACME'; DROP TABLE bom\_header; --%"
 
 
 def test_no_filters_yields_a_trivially_true_where(client_with):
@@ -654,6 +658,8 @@ _FILTER_COMBOS = [
     {},
     {"entity": "cfpl"},
     {"search": "cashew"},
+    {"search": "moon banana 45"},
+    {"search": "100% raw_cashew"},
     {"item_type": "pm"},
     {"is_active": False},
     {"search": "bar", "entity": "cdpl", "item_group": "BARS",
@@ -671,12 +677,77 @@ def test_generated_sql_is_valid_postgres(filters):
 
     pglast.parse_sql(_S._COUNT_SQL.format(where=where))
     pglast.parse_sql(_S._AGGREGATE_SQL.format(
-        where=where, limit_idx=idx, offset_idx=idx + 1))
+        where=where, order=_S._search_order(kwargs["search"], idx + 2),
+        limit_idx=idx, offset_idx=idx + 1))
 
     # Placeholders are contiguous $1..$N and every one has a bound value.
     used = {int(n) for n in re.findall(r"\$(\d+)", where)}
     assert used == set(range(1, len(params) + 1)) or not params
     assert idx == len(params) + 1
+
+
+# ── Search box: words in any order, not one phrase ───────────────────────────
+# On RDS (12 Dec 2026) "moon banana", "noice laddoo" and "ccd jaggery" all
+# returned nothing: the whole box was ONE ILIKE pattern, and those words are
+# not adjacent in "Moon Freeze Banana Date Fruit Bar - 45 Gm" and the like.
+def _filters(**kw):
+    args = dict.fromkeys(("search", "entity", "item_group", "customer_name",
+                          "is_active", "item_type"))
+    args.update(kw)
+    return _S._build_filters(**args)
+
+
+def test_search_binds_each_word_separately():
+    # NBSP and runs of spaces are separators too (21 stored FG names carry them).
+    where, params, idx = _filters(search="  Moon  banana  ")
+    assert params == ["%Moon%", "%banana%"]
+    assert idx == 3
+    assert "$1" in where and "$2" in where
+
+
+def test_search_escapes_like_wildcards_in_each_word():
+    _, params, _ = _filters(search="100% raw_cashew")
+    assert params == [r"%100\%%", r"%raw\_cashew%"]
+
+
+def test_search_word_can_match_a_material_on_the_bom():
+    where, _, _ = _filters(search="banana")
+    assert re.search(r"EXISTS \(SELECT 1 FROM bom_line \w+ WHERE \w+\.bom_id = h\.bom_id"
+                     r" AND \w+\.material_sku_name ILIKE \$1\)", where), where
+
+
+@pytest.mark.asyncio
+async def test_search_lists_boms_whose_own_fields_match_first():
+    conn = FakeConn(rows=[], total=0)
+    await _S.list_bom_aggregate(conn, search="moon banana")
+    # The LAST "ORDER BY": an ARRAY_AGG(... ORDER BY ...) comes earlier.
+    order = conn.agg_sql.rsplit("ORDER BY", 1)[1]
+    assert "$1" in order and "$2" in order
+    assert order.index("$2") < order.index("h.fg_sku_name ASC")
+    # Ranked on the BOM's own fields only: a material hit is a weaker match.
+    assert "material_sku_name" not in order
+
+
+@pytest.mark.asyncio
+async def test_search_lists_names_holding_the_typed_phrase_first():
+    """Word matching widens "45 gm" from 6 BOMs to ~113 on RDS ("45" is in
+    "450gm", "gm" is everywhere), so the old phrase hits are ranked on top."""
+    conn = FakeConn(rows=[], total=0)
+    await _S.list_bom_aggregate(conn, search="  45  gm ")
+    sql, args = conn.only("bom_header", "LIMIT")
+    # $1,$2 words · $3 LIMIT · $4 OFFSET · $5 the phrase (page query only)
+    assert args[-1] == "%45 gm%"
+    order = sql.rsplit("ORDER BY", 1)[1]
+    assert order.index("$5") < order.index("$1")
+    _, count_args = conn.only("COUNT(*)\nFROM bom_header")
+    assert count_args == ("%45%", "%gm%")
+
+
+@pytest.mark.asyncio
+async def test_without_search_the_order_is_plain_name_order():
+    conn = FakeConn(rows=[], total=0)
+    await _S.list_bom_aggregate(conn)
+    assert "ORDER BY h.fg_sku_name ASC" in conn.agg_sql
 
 
 @requires_pglast
