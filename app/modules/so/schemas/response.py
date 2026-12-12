@@ -28,6 +28,8 @@ class UploadSummary(BaseModel):
     so_ok: int = 0
     so_mismatch: int = 0
     so_warning: int = 0
+    # Saved invoices that this upload's SOs picked up (link_saved_invoices).
+    invoices_linked: int = 0
     # Fulfillment-availability counters — back the "Pending SO" / "Fulfilled SO"
     # listing chips. so_pending = SOs with at least one so_fulfillment_v2 line
     # whose pending_qty_kg > 0; so_fulfilled = SOs that have fulfillment rows

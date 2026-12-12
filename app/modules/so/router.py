@@ -45,6 +45,7 @@ from app.modules.so.services.updater import (
 from app.modules.so.schemas.sales_invoice import SalesInvoiceUploadResponse
 from app.modules.so.services.sales_invoices import (
     InvoiceTablesMissing,
+    link_saved_invoices,
     process_sales_invoices,
     save_sales_invoices,
 )
@@ -53,6 +54,24 @@ from app.modules.so.services import demand, demand_xlsx, pending_orders
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/so", tags=["Sales Orders"])
+
+
+async def _link_saved_invoices(pool) -> int:
+    """After an SO change: tie already-saved invoices to SOs / SO lines that
+    are new or re-created (sales_invoices.link_saved_invoices). Returns the
+    invoices that got a link. Never fails the SO change it follows."""
+    try:
+        return (await link_saved_invoices(pool))["invoices"]
+    except Exception:
+        logger.exception("Linking saved invoices to SOs failed")
+        return 0
+
+
+async def _link_after_upload(pool, result: dict) -> None:
+    """Link saved invoices and report how many in the upload's summary."""
+    linked = await _link_saved_invoices(pool)
+    if isinstance(result.get("summary"), dict):
+        result["summary"]["invoices_linked"] = linked
 
 
 @router.post("/upload", response_model=SOUploadResponse, status_code=201)
@@ -87,6 +106,7 @@ async def upload_excel(request: Request, file: UploadFile = File(...),
             )
         raise HTTPException(500, detail=f"Failed to process Excel file: {error_msg}")
 
+    await _link_after_upload(pool, result)
     return SOUploadResponse(**result)
 
 
@@ -119,6 +139,7 @@ async def upload_so_book(request: Request, file: UploadFile = File(...),
             raise HTTPException(409, detail=f"Duplicate data detected. {error_msg}")
         raise HTTPException(500, detail=f"Failed to process SO Book: {error_msg}")
 
+    await _link_after_upload(pool, result)
     return SOUploadResponse(**result)
 
 
@@ -345,6 +366,8 @@ async def update_confirm(request: Request, body: SOUpdateConfirmRequest, file_ha
     # Clean up stored file
     pending.pop(file_hash, None)
 
+    # The update re-creates SO lines: re-tie their saved invoices.
+    await _link_saved_invoices(pool)
     return SOUpdateConfirmResponse(**result)
 
 
@@ -370,6 +393,8 @@ async def manual_update(request: Request, body: SOManualUpdateRequest,
         logger.exception("Manual SO update failed")
         raise HTTPException(500, detail=f"Failed to update SO: {str(e)}")
 
+    # The update re-creates SO lines: re-tie their saved invoices.
+    await _link_saved_invoices(pool)
     return SOManualUpdateResponse(**result)
 
 
@@ -393,6 +418,7 @@ async def create_so(request: Request, body: SOCreateRequest,
             raise HTTPException(409, detail=f"Duplicate data detected. {error_msg}")
         raise HTTPException(500, detail=f"Failed to create SO: {error_msg}")
 
+    await _link_after_upload(pool, result)
     return SOUploadResponse(**result)
 
 

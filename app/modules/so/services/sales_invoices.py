@@ -56,17 +56,23 @@ async def _load_sos(pool, references: list[str]) -> dict[str, dict[str, Any]]:
     if not references or pool is None:
         return {}
     async with pool.acquire() as conn:
-        heads = await conn.fetch(
-            "SELECT so_id, so_number FROM so_header WHERE upper(trim(so_number)) = ANY($1::text[])",
-            references,
-        )
-        if not heads:
-            return {}
-        rows = await conn.fetch(
-            "SELECT so_id, so_line_id, sku_name FROM so_line WHERE so_id = ANY($1::int[]) "
-            "ORDER BY so_id, line_number",
-            [h["so_id"] for h in heads],
-        )
+        return await _sos_by_reference(conn, references)
+
+
+async def _sos_by_reference(conn, references: list[str]) -> dict[str, dict[str, Any]]:
+    if not references:
+        return {}
+    heads = await conn.fetch(
+        "SELECT so_id, so_number FROM so_header WHERE upper(trim(so_number)) = ANY($1::text[])",
+        references,
+    )
+    if not heads:
+        return {}
+    rows = await conn.fetch(
+        "SELECT so_id, so_line_id, sku_name FROM so_line WHERE so_id = ANY($1::int[]) "
+        "ORDER BY so_id, line_number",
+        [h["so_id"] for h in heads],
+    )
     lines: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         lines[r["so_id"]].append({"so_line_id": r["so_line_id"], "sku_name": r["sku_name"] or ""})
@@ -280,3 +286,66 @@ async def save_sales_invoices(pool, result: dict[str, Any], *, uploaded_by: str 
                 await conn.executemany(_INSERT_LINE, line_rows)
     return {"inserted": len(set(numbers) - existing), "updated": len(set(numbers) & existing),
             "lines": len(line_rows)}
+
+
+# Saved invoices that still miss a link: ones with no SO that quote a
+# reference (every item), and linked ones with an item on no SO line (those
+# items). A service invoice with no items comes back once, line_no NULL.
+_LINK_CANDIDATES = """
+SELECT i.invoice_no, i.so_number, i.reference, il.line_no, il.particulars
+  FROM sales_invoice i
+  LEFT JOIN sales_invoice_line il ON il.invoice_no = i.invoice_no AND il.so_line_id IS NULL
+ WHERE (i.so_number IS NULL AND btrim(coalesce(i.reference, '')) <> '')
+    OR (i.so_number IS NOT NULL AND il.invoice_no IS NOT NULL)
+ ORDER BY i.invoice_no, il.line_no
+"""
+# Only empty links are filled: a link already there is never changed.
+_LINK_INVOICE = "UPDATE sales_invoice SET so_number = $2, updated_at = now() WHERE invoice_no = $1 AND so_number IS NULL"
+_LINK_LINE = ("UPDATE sales_invoice_line SET so_line_id = $3 "
+              "WHERE invoice_no = $1 AND line_no = $2 AND so_line_id IS NULL")
+
+
+async def plan_invoice_links(conn) -> tuple[list[tuple[str, str]], list[tuple[str, int, int]]]:
+    """What link_saved_invoices would fill, without writing: (invoice_no,
+    so_number) for invoices whose reference is now an SO, and (invoice_no,
+    line_no, so_line_id) for items now matching a line of their SO. Matched
+    exactly as the upload matches (reference = SO number, article >= SO_LINE_MATCH)."""
+    rows = await conn.fetch(_LINK_CANDIDATES)
+    if not rows:
+        return [], []
+    key = lambda r: (r["so_number"] or r["reference"] or "").strip().upper()  # noqa: E731
+    sos = await _sos_by_reference(conn, sorted({key(r) for r in rows} - {""}))
+    heads: dict[str, str] = {}
+    lines: list[tuple[str, int, int]] = []
+    for r in rows:
+        so = sos.get(key(r))
+        if so is None:
+            continue
+        if r["so_number"] is None:
+            heads[r["invoice_no"]] = so["so_number"]
+        if r["line_no"] is not None:
+            so_line, _ = _so_line_for(r["particulars"], so["lines"])
+            if so_line:
+                lines.append((r["invoice_no"], r["line_no"], so_line["so_line_id"]))
+    return list(heads.items()), lines
+
+
+async def link_saved_invoices(pool) -> dict[str, int]:
+    """Tie saved invoices to SOs and SO lines that weren't there when the
+    invoices were saved: an SO Book uploaded after the Sales Register, or an
+    SO whose lines an update re-created (their invoice items go to NULL on the
+    delete). Run after every SO change; returns how many invoices got a new
+    link and how many items were tied to an SO line."""
+    async with pool.acquire() as conn:
+        ready = await conn.fetchval(
+            "SELECT to_regclass('public.sales_invoice') IS NOT NULL "
+            "AND to_regclass('public.sales_invoice_line') IS NOT NULL")
+        if not ready:
+            return {"invoices": 0, "lines": 0}
+        async with conn.transaction():
+            heads, lines = await plan_invoice_links(conn)
+            if heads:
+                await conn.executemany(_LINK_INVOICE, heads)
+            if lines:
+                await conn.executemany(_LINK_LINE, lines)
+    return {"invoices": len({no for no, _ in heads} | {no for no, _, _ in lines}), "lines": len(lines)}
