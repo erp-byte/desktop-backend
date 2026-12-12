@@ -243,11 +243,12 @@ def test_materials_are_sorted_by_to_order_largest_first():
     assert [m["name"] for m in out["materials"]] == ["Cashew W320", "Almond 27/30"]
 
 
-def test_filter_rows_by_company_and_internal_sos_never_count():
+def test_filter_rows_by_company_and_so_type():
     rows = [row(1, "A", 1, company="CFPL"), row(2, "B", 1, company="CDPL"),
             row(3, "C", 1, customer="Candor Foods Pvt Ltd (Internal SO)")]
-    assert [r["so_line_id"] for r in D.filter_rows(rows, company="cfpl")] == [1]
-    assert [r["so_line_id"] for r in D.filter_rows(rows, company="")] == [1, 2]
+    assert [r["so_line_id"] for r in D.filter_rows(rows, company="cfpl", so_type="all")] == [1, 3]
+    assert [r["so_line_id"] for r in D.filter_rows(rows, company="", so_type="customer")] == [1, 2]
+    assert [r["so_line_id"] for r in D.filter_rows(rows, company="", so_type="internal")] == [3]
 
 
 def test_the_summary_adds_up():

@@ -208,23 +208,22 @@ def test_stock_totals_are_none_without_the_stock_take_tables():
     assert _run(go) is None
 
 
-def test_the_whole_chain_for_customer_sos(seeded_stock):
+def test_the_whole_chain_for_all_sos(seeded_stock):
     async def go(conn):
         await _seed(conn)
-        return await D.fetch_demand(conn, company="")
+        return await D.fetch_demand(conn, company="", so_type="all")
     out = _run(go)
-    # FG: 500 pouches pending (100 kg); the internal SO's 50 kg never counts.
-    # 10 kg SFG in stock -> 90 kg to make = 450 pouches x 0.2 kg (the active
-    # BOM, per pouch since all_sku.uom is 0.2) = 90 kg cashew.
+    # FG: 500 pouches pending (100 kg) + internal 50 kg = 150 kg; 10 kg SFG
+    # in stock -> 140 kg to make = 700 pouches x 0.2 kg (the active BOM, per
+    # pouch since all_sku.uom is 0.2) = 140 kg cashew.
     fg = next(f for f in out["fgs"] if f["name"] == FG)
-    assert (fg["pending_kg"], fg["sfg"]["used_kg"], fg["to_make_kg"]) == (100, 10, 90)
-    assert [line["so_no"] for line in fg["so_lines"]] == ["CF-SO/26-27/1"]
+    assert (fg["pending_kg"], fg["sfg"]["used_kg"], fg["to_make_kg"]) == (150, 10, 140)
     assert (fg["bom"]["bom_id"], fg["bom"]["basis"]) == (1, "units")
     cashew = _material(out, "Cashew W320")
     # Stock 30 - 5 used = 25; on order: TR-1 40 - 25 received = 15 (fully
     # received and deleted POs left out).
     assert (cashew["needed_kg"], cashew["in_stock_kg"], cashew["on_order_kg"], cashew["to_order_kg"]) == \
-        (90, 25, 15, 50)
+        (140, 25, 15, 100)
     almond = _material(out, "Almond 27/30")
     assert (almond["needed_kg"], almond["in_stock_kg"], almond["on_order_kg"], almond["to_order_kg"]) == \
         (40, 5, 20, 15)
@@ -232,11 +231,11 @@ def test_the_whole_chain_for_customer_sos(seeded_stock):
     assert out["notes"] == []
 
 
-def test_company_narrows_the_demand_and_the_pos(seeded_stock):
+def test_company_and_so_type_narrow_the_demand_and_the_pos(seeded_stock):
     async def go(conn):
         await _seed(conn)
-        return (await D.fetch_demand(conn, company="CFPL"),
-                await D.fetch_demand(conn, company="CDPL"))
+        return (await D.fetch_demand(conn, company="CFPL", so_type="customer"),
+                await D.fetch_demand(conn, company="CDPL", so_type="all"))
     cfpl, cdpl = _run(go)
     assert [f["name"] for f in cfpl["fgs"]] == [FG]
     assert _material(cfpl, "Cashew W320")["needed_kg"] == 90     # 100 kg - 10 kg SFG
@@ -247,7 +246,7 @@ def test_company_narrows_the_demand_and_the_pos(seeded_stock):
 def test_missing_sfg_map_and_stock_tables_are_notes_not_errors(seeded_stock):
     async def go(conn):
         await _seed(conn, sfg=False, stock=False)
-        return await D.fetch_demand(conn, company="")
+        return await D.fetch_demand(conn, company="", so_type="all")
     out = _run(go)
     assert out["summary"]["sfg_map"] is False
     assert len(out["notes"]) == 2

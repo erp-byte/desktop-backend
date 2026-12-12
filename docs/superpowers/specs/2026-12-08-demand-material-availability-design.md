@@ -223,16 +223,3 @@ calls, and they supersede the text above where the two differ.
   dd.mm.yyyy.xlsx`. Sheets: *RM to order* (the page's rows, To order as
   `=MAX(0,B-C-D)` and a SUM total row, so a corrected figure recalculates;
   FG articles left out of the total named under it), *RM by FG*, *Not costed*.
-
-## Changed 2026-12-12: customer SOs only (user's request)
-
-"In the demand there should be no internal SO to be considered, only the
-customer SO." The SO type filter is gone: the page, `GET /api/v1/so/demand`
-and the Excel export always leave internal SOs out (`demand.filter_rows`, the
-same `\binternal\b` test on the customer name as before). The backend went
-live first, under the page hosted since 8 Dec, which still has the SO type
-picker and sends `so_type`: All and Customer both get the customer SOs, and
-Internal gets an empty answer with a note that internal SOs are not counted
-(router `_customer_demand`). The new page sends no `so_type`. The Excel is named
-`RM to order [CO] dd.mm.yyyy.xlsx` and its title says "pending customer SOs".
-This replaces the "SO type ... default All SOs" decision above.
