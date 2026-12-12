@@ -22,7 +22,6 @@ from openpyxl.utils import get_column_letter
 HEADER_ROW = 4
 KG_FORMAT = "#,##0.000"
 
-SO_TYPE_LABEL = {"all": "All SOs", "customer": "Customer SOs", "internal": "Internal SOs"}
 REASON = {"no_kg": "No kg on the SO lines", "no_bom": "No BOM found", "no_rm_lines": "BOM has no RM lines"}
 
 _RM_COLUMNS = [("RM", 40), ("Needed kg", 14), ("In stock kg", 14), ("On order kg", 14), ("To order kg", 14),
@@ -45,12 +44,10 @@ def _score(s) -> str:
     return "exact" if float(s) >= 1 else f"{float(s):.2f}"
 
 
-def file_name(as_of: date, company: str, so_type: str) -> str:
+def file_name(as_of: date, company: str) -> str:
     parts = ["RM to order"]
     if company:
         parts.append(company)
-    if so_type != "all":
-        parts.append(SO_TYPE_LABEL.get(so_type, so_type))
     parts.append(f"{as_of:%d.%m.%Y}")
     return " ".join(parts) + ".xlsx"
 
@@ -65,11 +62,11 @@ def _header(ws, row: int, columns: list[tuple[str, int]]) -> None:
         ws.column_dimensions[get_column_letter(c)].width = width
 
 
-def _rm_sheet(ws, out: dict[str, Any], *, as_of: date, company: str, so_type: str) -> None:
+def _rm_sheet(ws, out: dict[str, Any], *, as_of: date, company: str) -> None:
     materials = out.get("materials") or []
     s = out.get("summary") or {}
-    ws.cell(1, 1, " · ".join(["RM to order for pending SOs", f"as of {as_of:%d-%m-%Y}",
-                              company or "All companies", SO_TYPE_LABEL.get(so_type, so_type)])).font = Font(bold=True, size=12)
+    ws.cell(1, 1, " · ".join(["RM to order for pending customer SOs", f"as of {as_of:%d-%m-%Y}",
+                              company or "All companies"])).font = Font(bold=True, size=12)
     ws.cell(2, 1, "To order = Needed − In stock − On order, never below 0. In stock = Stock Take Fresh Stock, "
                   "every warehouse and floor. On order = open POs less the boxes already received. Names are "
                   f"matched by cosine similarity (score {float(out.get('threshold') or 0):.2f} or more). "
@@ -153,10 +150,10 @@ def _not_costed_sheet(ws, out: dict[str, Any]) -> None:
     ws.freeze_panes = "A2"
 
 
-def demand_xlsx(out: dict[str, Any], *, as_of: date, company: str, so_type: str) -> bytes:
+def demand_xlsx(out: dict[str, Any], *, as_of: date, company: str) -> bytes:
     """The workbook for one demand answer (demand.build_demand / fetch_demand)."""
     wb = Workbook()
-    _rm_sheet(wb.active, out, as_of=as_of, company=company, so_type=so_type)
+    _rm_sheet(wb.active, out, as_of=as_of, company=company)
     wb.active.title = "RM to order"
     _by_fg_sheet(wb.create_sheet("RM by FG"), out)
     _not_costed_sheet(wb.create_sheet("Not costed"), out)

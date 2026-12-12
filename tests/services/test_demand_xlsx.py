@@ -22,8 +22,8 @@ def sample():
                  pos=[po("Cashew W320", 50)])
 
 
-def workbook(out, *, company="", so_type="all"):
-    return load_workbook(io.BytesIO(DX.demand_xlsx(out, as_of=AS_OF, company=company, so_type=so_type)))
+def workbook(out, *, company=""):
+    return load_workbook(io.BytesIO(DX.demand_xlsx(out, as_of=AS_OF, company=company)))
 
 
 def values(ws, r, cols=8):
@@ -63,9 +63,11 @@ def test_fgs_left_out_of_the_total_are_named_under_it():
     assert "Not costed sheet" in note
 
 
-def test_the_title_names_the_date_and_filters():
-    ws = workbook(sample(), company="CDPL", so_type="customer")["RM to order"]
-    assert ws.cell(1, 1).value == "RM to order for pending SOs · as of 08-12-2026 · CDPL · Customer SOs"
+def test_the_title_names_the_date_and_company():
+    ws = workbook(sample(), company="CDPL")["RM to order"]
+    assert ws.cell(1, 1).value == "RM to order for pending customer SOs · as of 08-12-2026 · CDPL"
+    assert workbook(sample())["RM to order"].cell(1, 1).value == \
+        "RM to order for pending customer SOs · as of 08-12-2026 · All companies"
     assert "To order = Needed − In stock − On order" in ws.cell(2, 1).value
 
 
@@ -98,5 +100,5 @@ def test_nothing_pending_still_gives_a_workbook_with_zero_totals():
 
 
 def test_file_name():
-    assert DX.file_name(AS_OF, "", "all") == "RM to order 08.12.2026.xlsx"
-    assert DX.file_name(AS_OF, "CFPL", "internal") == "RM to order CFPL Internal SOs 08.12.2026.xlsx"
+    assert DX.file_name(AS_OF, "") == "RM to order 08.12.2026.xlsx"
+    assert DX.file_name(AS_OF, "CFPL") == "RM to order CFPL 08.12.2026.xlsx"

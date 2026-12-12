@@ -225,50 +225,66 @@ async def get_pending_orders(request: Request, user=Depends(require_permission("
 
 
 @router.get("/demand")
-async def get_demand(request: Request, company: str = Query(""), so_type: str = Query("all"),
+async def get_demand(request: Request, company: str = Query(""), so_type: str = Query(""),
                      user=Depends(require_permission("so", action="view"))):
-    """The Demand page: for the SO lines still pending, the RM their FGs need
+    """The Demand page: for the customer SO lines still pending (internal SOs
+    never count), the RM their FGs need
     (FG stock, then the FG's canonical SFG stock, taken off first; the rest
     through the active BOM) against Stock Take Fresh Stock and open POs, and
     what is left to order. Names are matched by cosine similarity and every
-    match is returned with its score. Read-only; no money in it."""
-    company = _demand_filters(company, so_type)
+    match is returned with its score. Read-only; no money in it. so_type is
+    only for the page hosted since 8 Dec (see _customer_demand)."""
+    company = _demand_company(company)
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
-        out = await demand.fetch_demand(conn, company=company, so_type=so_type)
-    return {"as_of": _ist_today(), "company": company, "so_type": so_type, **out}
+        out = await _customer_demand(conn, company, so_type)
+    return {"as_of": _ist_today(), "company": company, **out}
 
 
 @router.get("/demand/export")
-async def export_demand(request: Request, company: str = Query(""), so_type: str = Query("all"),
+async def export_demand(request: Request, company: str = Query(""), so_type: str = Query(""),
                         user=Depends(require_permission("so", action="view"))):
     """The Demand page as Excel: RM to order with a total row, RM by FG, and
     the FG articles left out of the total (demand_xlsx)."""
-    company = _demand_filters(company, so_type)
+    company = _demand_company(company)
     today = _ist_today()
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
-        out = await demand.fetch_demand(conn, company=company, so_type=so_type)
-    body = demand_xlsx.demand_xlsx(out, as_of=today, company=company, so_type=so_type)
+        out = await _customer_demand(conn, company, so_type)
+    body = demand_xlsx.demand_xlsx(out, as_of=today, company=company)
     return Response(
         content=body,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="{demand_xlsx.file_name(today, company, so_type)}"',
+            "Content-Disposition": f'attachment; filename="{demand_xlsx.file_name(today, company)}"',
             # Both listed in main.py's CORS expose_headers.
             "X-Total-Rows": str(len(out["materials"])),
         },
     )
 
 
-def _demand_filters(company: str, so_type: str) -> str:
-    """The Demand filters checked; returns the company upper-cased ('' = all)."""
+def _demand_company(company: str) -> str:
+    """The Demand company filter checked; returns it upper-cased ('' = all)."""
     company = (company or "").strip().upper()
     if company not in ("", "CFPL", "CDPL"):
         raise HTTPException(status_code=400, detail="company must be CFPL, CDPL or empty")
-    if so_type not in demand.SO_TYPES:
-        raise HTTPException(status_code=400, detail="so_type must be all, customer or internal")
     return company
+
+
+INTERNAL_NOT_COUNTED = ("Demand counts customer SOs only; internal SOs are left out. "
+                        "Pick All SOs or Customer SOs.")
+
+
+async def _customer_demand(conn, company: str, so_type: str) -> dict:
+    """Demand for the customer SOs (12 Dec 2026, user's call: internal SOs never
+    count). The page hosted since 8 Dec still has an SO type picker and sends
+    so_type: All and Customer both get the customer SOs, and Internal gets
+    nothing, with a note saying why. The page without the picker sends none."""
+    if (so_type or "").strip().lower() == "internal":
+        out = demand.build_demand([], stock=[], boms=[], po_lines=[], sfg_rows=[], line_types={}, fg_uom={})
+        out["notes"].append(INTERNAL_NOT_COUNTED)
+        return out
+    return await demand.fetch_demand(conn, company=company)
 
 
 @router.get("/pending-orders/export")

@@ -3,6 +3,9 @@
 Design: docs/superpowers/specs/2026-12-08-demand-material-availability-design.md.
 A tracking read only; nothing here writes.
 
+Customer SOs only: internal SOs (Candor's own orders, booked to "Candor Foods
+Pvt Ltd (Internal SO)") are never counted (the user's call, 12 Dec 2026).
+
 Per FG article on the pending SO lines (pending = ordered - invoiced, the same
 figure as the Pending Orders screen), in kg:
 
@@ -46,7 +49,6 @@ from .name_match import NameIndex, normalise
 
 log = logging.getLogger(__name__)
 
-SO_TYPES = ("all", "customer", "internal")
 _INTERNAL = re.compile(r"\binternal\b", re.I)
 _CATEGORY_ORDER = {"fg": 0, "sfg": 1, "rm": 2}
 _NOT_COSTED = ("no_kg", "no_bom", "no_rm_lines")
@@ -62,15 +64,14 @@ def sfg_norm(fg_name) -> str:
     return normalise_key(fg_name or "").lower().strip()
 
 
-def filter_rows(rows: Iterable[dict], *, company: str = "", so_type: str = "all") -> list[dict]:
-    """Pending rows of one company ('' = all) and SO type (all/customer/internal)."""
+def filter_rows(rows: Iterable[dict], *, company: str = "") -> list[dict]:
+    """Pending customer-SO rows of one company ('' = all); internal SOs never count."""
     want = (company or "").strip().upper()
     out = []
     for r in rows:
         if want and str(r.get("Company") or "").strip().upper() != want:
             continue
-        internal = is_internal(r.get("Customer Name"))
-        if so_type == "customer" and internal or so_type == "internal" and not internal:
+        if is_internal(r.get("Customer Name")):
             continue
         out.append(r)
     return out
@@ -140,7 +141,6 @@ def _group(rows: list[dict], line_types: dict) -> list[_Fg]:
             "pending_qty": r.get("Pending Qty."),
             "units": r.get("UNITS/KGS"),
             "kg": None if kg is None else _r3(kg),
-            "internal": is_internal(r.get("Customer Name")),
         })
     return list(groups.values())
 
@@ -481,15 +481,15 @@ async def _fetch_boms(conn) -> list[dict]:
     return list(boms.values())
 
 
-async def fetch_demand(conn, *, company: str = "", so_type: str = "all") -> dict[str, Any]:
-    """The Demand page for one company ('' = all) and SO type, read from the database."""
+async def fetch_demand(conn, *, company: str = "") -> dict[str, Any]:
+    """The Demand page for one company ('' = all), customer SOs only, read from the database."""
     from app.modules.stock_take.services import latest_stock_service
     from . import pending_orders
 
     lines, dispatches, plans, _ = await pending_orders.fetch_inputs(conn)
     today = date.today()
     rows = pending_orders.pending_rows(lines, dispatches, plans, today, include_dispatched=False)
-    rows = filter_rows(rows, company=company, so_type=so_type)
+    rows = filter_rows(rows, company=company)
 
     ids = [r["so_line_id"] for r in rows]
     line_types = {r["so_line_id"]: r["item_type"] for r in await conn.fetch(_LINE_TYPES_SQL, ids)}
