@@ -1239,10 +1239,10 @@ def test_create_defaults_effective_from_when_omitted(client_with):
     assert dict(zip(_cols_of(sql), args))["effective_from"] is not None
 
 
-@pytest.mark.parametrize("qty", [0.0004, 0.0001])
+@pytest.mark.parametrize("qty", [0.0000004, 0.0000001])
 def test_create_rejects_a_quantity_that_rounds_to_zero(client_with, qty):
-    """NUMERIC(15,3): 0.0004 stores as 0.000. The line then sits on the BOM
-    looking present while the planner indents nothing for it."""
+    """NUMERIC(15,6): 0.0000004 stores as 0.000000. The line then sits on the
+    BOM looking present while the planner indents nothing for it."""
     conn = WriteConn()
     res = client_with(conn).post(BASE, json=_payload(
         lines=[_line(quantity_per_unit=qty)]))
@@ -1251,11 +1251,16 @@ def test_create_rejects_a_quantity_that_rounds_to_zero(client_with, qty):
     assert conn.sql_of("INSERT INTO") == []
 
 
-def test_create_accepts_the_smallest_representable_quantity(client_with):
+@pytest.mark.parametrize("qty", [0.000001, 0.0001, 0.0004])
+def test_create_accepts_per_piece_quantities_down_to_a_milligram(client_with, qty):
+    """Per-bar amounts like 0.0001 kg of a flavour were refused (and stored as
+    0.000) before migration 148 widened the column to NUMERIC(15,6)."""
     conn = WriteConn()
     res = client_with(conn).post(BASE, json=_payload(
-        lines=[_line(quantity_per_unit=0.001)]))
+        lines=[_line(quantity_per_unit=qty)]))
     assert res.status_code == 201, res.text
+    sql, args = conn.sql_of("INSERT INTO bom_line")[0]
+    assert dict(zip(_cols_of(sql), args))["quantity_per_unit"] == qty
 
 
 @pytest.mark.parametrize("tol", [2, 10, 1.5, -0.1])

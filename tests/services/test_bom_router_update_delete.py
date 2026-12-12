@@ -417,7 +417,7 @@ def test_update_maps_a_unique_violation_race_to_409(client_with):
     ({"allowed_balance_tolerance_pct": 2}, "bad_tolerance"),
     ({"lines": [_line(item_type="raw")]}, "bad_item_type"),
     ({"lines": [_line(quantity_per_unit=0)]}, "bad_qty"),
-    ({"lines": [_line(quantity_per_unit=0.0004)]}, "qty_below_precision"),
+    ({"lines": [_line(quantity_per_unit=0.0000004)]}, "qty_below_precision"),
     ({"lines": [_line(staging_method="teleport")]}, "bad_staging_method"),
     ({"route": [{"process_name": " "}]}, "no_process_name"),
 ])

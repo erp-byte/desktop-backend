@@ -72,12 +72,14 @@ import asyncpg
 
 from app.core.helpers import normalise_key
 
-# NUMERIC(15,3) on bom_line.quantity_per_unit. Anything smaller rounds to 0.000
-# on insert, and a zero-quantity line is worse than an imprecise one: it stays
-# on the BOM so nobody notices it is missing, but the planner indents nothing
-# and the material is never issued. refresh_bom_from_tally.q3 clamps to this
-# for the same reason.
-MIN_QTY_PER_UNIT = 0.001
+# NUMERIC(15,6) on bom_line.quantity_per_unit (migration 148; it was (15,3)).
+# Anything smaller rounds to 0.000000 on insert, and a zero-quantity line is
+# worse than an imprecise one: it stays on the BOM so nobody notices it is
+# missing, but the planner indents nothing and the material is never issued.
+# Six decimals because a per-piece BOM (all_sku.uom <> 1) carries per-bar
+# amounts like 0.0001 kg of a flavour, which three decimals stored as 0.
+QTY_DECIMALS = 6
+MIN_QTY_PER_UNIT = 0.000001
 
 # NUMERIC(5,4) on bom_header.allowed_balance_tolerance_pct, so >= 10 overflows
 # the column outright. It is also read as a FRACTION, not a percent, despite the
@@ -299,17 +301,16 @@ def _validate_lines(lines: list[dict]) -> dict | None:
             return _err("bad_qty",
                         f"Line {i}: quantity_per_unit must be a number > 0",
                         line_number=i, quantity_per_unit=ln.get("quantity_per_unit"))
-        # > 0 is not enough: the column is NUMERIC(15,3), so 0.0004 is stored as
-        # 0.000. The line then sits on the BOM looking present while the planner
-        # indents nothing for it -- the failure refresh_bom_from_tally.q3 clamps
-        # against. Refuse rather than silently clamp: only the author knows
-        # whether the intended unit was kg or g.
-        if round(qty, 3) < MIN_QTY_PER_UNIT:
+        # > 0 is not enough: the column is NUMERIC(15,6), so 0.0000004 is
+        # stored as 0.000000. The line then sits on the BOM looking present
+        # while the planner indents nothing for it. Refuse rather than silently
+        # clamp: only the author knows whether the intended unit was kg or g.
+        if round(qty, QTY_DECIMALS) < MIN_QTY_PER_UNIT:
             return _err("qty_below_precision",
-                        f"Line {i}: quantity_per_unit {qty} rounds to 0.000 at "
-                        f"the column's NUMERIC(15,3) precision. Use at least "
-                        f"{MIN_QTY_PER_UNIT}, or express the quantity in a "
-                        f"smaller unit.",
+                        f"Line {i}: quantity_per_unit {qty} rounds to 0 at the "
+                        f"column's NUMERIC(15,{QTY_DECIMALS}) precision. Use at "
+                        f"least {MIN_QTY_PER_UNIT:.6f}, or express the quantity "
+                        f"in a smaller unit.",
                         line_number=i, quantity_per_unit=qty,
                         minimum=MIN_QTY_PER_UNIT)
         sm = ln.get("staging_method")
