@@ -273,3 +273,192 @@ def test_the_summary_totals_the_rm_kg():
 def test_the_summary_totals_are_zero_with_nothing_pending():
     s = build([])["summary"]
     assert (s["needed_kg"], s["in_stock_kg"], s["on_order_kg"], s["to_order_kg"]) == (0, 0, 0, 0)
+
+
+# ── The chain: FG -> in-house SFG -> RM, linked to the SFG's internal SO ─────
+# On RDS (14 Dec 2026) 110 "materials" on the page were items Candor makes
+# itself (SFGs, roasted bulk, hamper packs): an FG's BOM names them as a line,
+# so they showed as RM to order, while the internal SO for the same SFG brought
+# its real RM in as a second, separate demand.
+INTERNAL = "Candor Foods Pvt Ltd (Internal SO)"
+
+
+def types(**by_name):
+    return {D.normalise(k.replace("_", " ")): set(v) for k, v in by_name.items()}
+
+
+BAR = "CCD Bar"
+SEMI = "CCD Bar Semi Finished"
+BAR_BOM = bom(10, BAR, [(SEMI, "rm", 0.03, 0), ("Wrapper", "pm", 1, 0)])
+SEMI_BOM = bom(11, SEMI, [("Almond Tukda", "rm", 0.6, 0), ("Dates Paste", "rm", 0.4, 0)])
+CHAIN_TYPES = types(CCD_Bar={"fg"}, CCD_Bar_Semi_Finished={"fg"}, Almond_Tukda={"rm"}, Dates_Paste={"rm"})
+
+
+def chain(rows, **kw):
+    kw.setdefault("boms", [BAR_BOM, SEMI_BOM])
+    kw.setdefault("fg_uom", {"ccd bar": 0.03})
+    return D.build_demand(rows, stock=list(kw.get("stock_items", ())), boms=kw["boms"], po_lines=[],
+                          sfg_rows=[], line_types=kw.get("line_types", {}), fg_uom=kw["fg_uom"],
+                          sku_types=kw.get("sku_types", CHAIN_TYPES))
+
+
+def fg_row(out, name):
+    hits = [f for f in out["fgs"] if f["name"] == name]
+    assert len(hits) == 1, [f["name"] for f in out["fgs"]]
+    return hits[0]
+
+
+def test_an_sfg_on_the_bom_is_made_in_house_and_costed_through_its_own_bom():
+    # 1000 bars of 30 g: 30 kg of semi-finished, per kg 0.6 almond + 0.4 dates.
+    out = chain([row(1, BAR, 1000, 0.03)])
+    assert SEMI not in [m["name"] for m in out["materials"]]
+    assert material(out, "Almond Tukda")["needed_kg"] == pytest.approx(18)
+    assert material(out, "Dates Paste")["needed_kg"] == pytest.approx(12)
+    semi = fg_row(out, SEMI)
+    assert (semi["pending_kg"], semi["to_make_kg"], semi["status"]) == (30, 30, "ok")
+    assert any(BAR in i for i in semi["issues"])
+    assert material(out, "Almond Tukda")["fgs"][0]["fg_id"] == semi["id"]
+    assert any(SEMI in i for i in fg_row(out, BAR)["issues"])
+
+
+@pytest.mark.parametrize("internal_kg, counted", [(20, 30), (50, 50)])
+def test_the_sfgs_internal_so_is_the_same_demand_so_the_larger_counts(internal_kg, counted):
+    rows = [row(1, BAR, 1000, 0.03), row(2, SEMI, internal_kg, so="CF-SO/9", customer=INTERNAL)]
+    out = chain(rows)
+    semi = fg_row(out, SEMI)
+    assert semi["pending_kg"] == counted
+    assert [l["so_line_id"] for l in semi["so_lines"]] == [2]
+    assert any("larger" in i for i in semi["issues"])
+    assert material(out, "Almond Tukda")["needed_kg"] == pytest.approx(counted * 0.6)
+    # The Pending FG tile still shows what the SOs say; To make counts each kg once.
+    assert out["summary"]["pending_kg"] == 30 + internal_kg
+    assert out["summary"]["fg_articles"] == 2
+
+
+def test_a_customer_and_an_internal_so_for_the_same_fg_are_one_demand():
+    rows = [row(1, "Cashew Roasted Salted 200g", 100),
+            row(2, "Cashew Roasted Salted 200g", 300, so="CF-SO/9", customer=INTERNAL)]
+    out = build(rows, boms=[CASHEW_BOM])
+    assert out["fgs"][0]["pending_kg"] == 300
+    assert material(out, "Cashew W320")["needed_kg"] == 300
+
+
+def test_the_sfgs_own_stock_comes_off_before_its_rm():
+    out = chain([row(1, BAR, 1000, 0.03)], stock_items=[stock("CCD BAR SEMI FINISHED", 10, "RM")])
+    semi = fg_row(out, SEMI)
+    assert (semi["fg_stock"]["used_kg"], semi["to_make_kg"]) == (10, 20)
+    assert material(out, "Almond Tukda")["needed_kg"] == pytest.approx(12)
+
+
+def test_the_chain_goes_down_every_level():
+    # hamper -> 100 g pack -> bulk -> RM
+    boms = [bom(1, "Gift Hamper 400g", [("Almonds Salted 100g", "rm", 0.4, 0)]),
+            bom(2, "Almonds Salted 100g", [("Almonds Salted Bulk", "rm", 0.1, 0)]),
+            bom(3, "Almonds Salted Bulk", [("Almond 27/30", "rm", 1.0, 0)])]
+    t = types(Gift_Hamper_400g={"fg"}, Almonds_Salted_100g={"fg"}, Almonds_Salted_Bulk={"sfg"})
+    out = chain([row(1, "Gift Hamper 400g", 100, 0.4)], boms=boms, sku_types=t,
+                fg_uom={"gift hamper 400g": 0.4, "almonds salted 100g": 0.1})
+    # 100 hampers x 0.4 kg = 40 kg of packs = 400 packs x 0.1 kg = 40 kg bulk.
+    assert [m["name"] for m in out["materials"]] == ["Almond 27/30"]
+    assert material(out, "Almond 27/30")["needed_kg"] == pytest.approx(40)
+
+
+def test_a_bought_rm_that_happens_to_have_a_bom_stays_rm():
+    b = bom(1, "Cashew Masala 200g", [("Cashew 320", "rm", 1.0, 0)])
+    grading = bom(2, "Cashew 320", [("Cashew W320 Raw", "rm", 1.0, 0)])
+    out = chain([row(1, "Cashew Masala 200g", 100)], boms=[b, grading], fg_uom={},
+                sku_types=types(Cashew_Masala_200g={"fg"}, Cashew_320={"rm"}))
+    assert material(out, "Cashew 320")["needed_kg"] == 100
+    assert "Cashew W320 Raw" not in [m["name"] for m in out["materials"]]
+
+
+def test_an_rm_typed_item_with_an_internal_so_is_made_in_house():
+    # Roasted seeds are typed RM in all_sku, but Candor roasts them: it has a
+    # BOM and an internal SO, and that internal SO is the same demand.
+    boms = [bom(1, "Seeds Mix 1kg", [("Watermelon Seeds Roasted", "rm", 1.0, 0)]),
+            bom(2, "Watermelon Seeds Roasted", [("Raw Watermelon Seeds", "rm", 1.1, 0)])]
+    rows = [row(1, "Seeds Mix 1kg", 100), row(2, "Watermelon Seeds Roasted", 60, so="CF-SO/9", customer=INTERNAL)]
+    out = chain(rows, boms=boms, fg_uom={}, line_types={2: "rm"},
+                sku_types=types(Seeds_Mix_1kg={"fg"}, Watermelon_Seeds_Roasted={"rm"}))
+    assert [m["name"] for m in out["materials"]] == ["Raw Watermelon Seeds"]
+    assert material(out, "Raw Watermelon Seeds")["needed_kg"] == pytest.approx(110)
+
+
+def test_an_internal_so_for_a_bought_rm_overlaps_the_fgs_need_for_it():
+    rows = [row(1, "Cashew Roasted Salted 200g", 100),
+            row(2, "Cashew W320", 60, so="CF-SO/9", customer=INTERNAL)]
+    out = build(rows, boms=[CASHEW_BOM], line_types={2: "rm"})
+    assert material(out, "Cashew W320")["needed_kg"] == 100
+    internal = next(f for f in out["fgs"] if f["status"] == "rm_direct")
+    assert internal["to_make_kg"] == 0
+    assert any("larger" in i for i in internal["issues"])
+
+
+def test_a_bom_loop_is_reported_not_followed_forever():
+    boms = [bom(1, "Mix A", [("Mix B", "rm", 1.0, 0)]), bom(2, "Mix B", [("Mix A", "rm", 1.0, 0)])]
+    out = chain([row(1, "Mix A", 10)], boms=boms, fg_uom={}, sku_types=types(Mix_A={"fg"}, Mix_B={"fg"}))
+    assert any("loop" in i for f in out["fgs"] for i in f["issues"])
+
+
+def test_bom_lines_in_grams_count_as_kg():
+    b = {"bom_id": 1, "fg_sku_name": "Namkeen", "entity": "cfpl", "version": 1,
+         "lines": [{"material": "Almond Sliced", "item_type": "rm", "qty": 20, "loss_pct": 0, "uom": "gm"}]}
+    out = build([row(1, "Namkeen", 100)], boms=[b])
+    assert material(out, "Almond Sliced")["needed_kg"] == pytest.approx(2)
+
+
+def test_a_bom_adding_up_to_far_more_than_the_article_is_flagged():
+    b = bom(1, "Gift Hamper 400g", [("Almond 27/30", "rm", 1, 0), ("Cashew W320", "rm", 1, 0)])
+    out = build([row(1, "Gift Hamper 400g", 10, 0.4)], boms=[b], fg_uom={"gift hamper 400g": 0.4})
+    assert any("per kg" in i for i in out["fgs"][0]["issues"])
+
+
+def test_without_all_sku_types_nothing_is_exploded_by_type():
+    out = D.build_demand([row(1, BAR, 1000, 0.03)], stock=[], boms=[BAR_BOM, SEMI_BOM], po_lines=[],
+                         sfg_rows=[], line_types={}, fg_uom={"ccd bar": 0.03})
+    assert material(out, SEMI)["needed_kg"] == pytest.approx(30)
+
+
+def test_rm_a_bom_lists_beside_its_sfg_is_counted_once_through_the_sfg():
+    # The bar's BOM names the semi-finished AND the semi's own RM again.
+    bar = bom(10, BAR, [(SEMI, "rm", 0.03, 0), ("Almond Tukda", "rm", 0.018, 0),
+                        ("Dates Paste", "rm", 0.012, 0), ("Wrapper", "pm", 1, 0)])
+    out = chain([row(1, BAR, 1000, 0.03)], boms=[bar, SEMI_BOM])
+    assert material(out, "Almond Tukda")["needed_kg"] == pytest.approx(18)
+    assert material(out, "Dates Paste")["needed_kg"] == pytest.approx(12)
+    issues = fg_row(out, BAR)["issues"]
+    assert any(SEMI in i and "Almond Tukda" in i and "Dates Paste" in i for i in issues)
+    assert not any("per kg" in i for i in issues)
+    assert {r["material"]: r["need_kg"] for r in fg_row(out, BAR)["rm"]}["Almond Tukda"] == 0
+
+
+PACKS = ("Almonds Salted 100g", "Cashew Salted 100g", "Raisins 100g")
+PACK_RM = {"Almonds Salted 100g": "Almond 27/30", "Cashew Salted 100g": "Cashew W320",
+           "Raisins 100g": "Indian Raisins"}
+
+
+def gift_box(qty_per_pack):
+    boms = [bom(1, "Gift Box 300g", [(p, "rm", qty_per_pack, 0) for p in PACKS])]
+    boms += [bom(2 + i, p, [(PACK_RM[p], "rm", 0.1, 0)]) for i, p in enumerate(PACKS)]
+    uom = {"gift box 300g": 0.3, **{p.lower(): 0.1 for p in PACKS}}
+    t = types(Gift_Box_300g={"fg"}, **{p.replace(" ", "_"): {"fg"} for p in PACKS})
+    return chain([row(1, "Gift Box 300g", 100, 0.3)], boms=boms, fg_uom=uom, sku_types=t)
+
+
+def test_packs_a_box_gives_in_kg_are_read_as_pack_counts():
+    # 3 packs of 100 g in a 300 g box, each entered as "1 kg": as kg the box
+    # would weigh 3 kg; as one pack each it weighs what it says.
+    out = gift_box(1)
+    box = fg_row(out, "Gift Box 300g")
+    assert any("pack" in i for i in box["issues"])
+    assert not any("per kg" in i for i in box["issues"])
+    # 100 boxes -> 100 packs of each -> 10 kg of each pack -> 10 kg of its RM.
+    for rm in PACK_RM.values():
+        assert material(out, rm)["needed_kg"] == pytest.approx(10)
+
+
+def test_pack_lines_that_are_not_whole_packs_stay_kg_and_flagged():
+    out = gift_box(1.5)
+    box = fg_row(out, "Gift Box 300g")
+    assert any("per kg" in i for i in box["issues"])
+    assert material(out, "Almond 27/30")["needed_kg"] == pytest.approx(150)

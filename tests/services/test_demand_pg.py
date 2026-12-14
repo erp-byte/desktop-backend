@@ -39,7 +39,7 @@ CREATE TABLE bom_header (bom_id SERIAL PRIMARY KEY, fg_sku_name TEXT NOT NULL, e
 CREATE TABLE bom_line (bom_line_id SERIAL PRIMARY KEY, bom_id INT, line_number INT,
                        material_sku_name TEXT, item_type TEXT, quantity_per_unit NUMERIC,
                        uom TEXT, loss_pct NUMERIC DEFAULT 0);
-CREATE TABLE all_sku (sku_id SERIAL, particulars TEXT, uom NUMERIC);
+CREATE TABLE all_sku (sku_id SERIAL, particulars TEXT, uom NUMERIC, item_type TEXT);
 CREATE TABLE po_header (transaction_no TEXT PRIMARY KEY, entity TEXT, po_number TEXT, po_date DATE,
                         vendor_supplier_name TEXT, status TEXT, deleted_at TIMESTAMPTZ);
 CREATE TABLE po_line (transaction_no TEXT, line_number INT, sku_name TEXT, po_weight NUMERIC,
@@ -143,7 +143,8 @@ async def _seed(conn, *, sfg=True, stock=True):
                        "quantity_per_unit, uom, loss_pct) VALUES "
                        "(1, 1, 'Cashew W320', 'rm', 0.2, 'kg', 0), (1, 2, 'Pouch 200g', 'pm', 1, 'pcs', 0), "
                        "(2, 1, 'Cashew W320', 'rm', 9, 'kg', 0)")
-    await conn.execute("INSERT INTO all_sku (particulars, uom) VALUES ($1, 0.2)", FG)
+    await conn.execute("INSERT INTO all_sku (particulars, uom, item_type) VALUES ($1, 0.2, 'fg'), "
+                       "('Cashew W320', NULL, 'rm')", FG)
 
     await conn.execute(
         "INSERT INTO po_header VALUES "
@@ -213,22 +214,23 @@ def test_the_whole_chain_for_all_sos(seeded_stock):
         await _seed(conn)
         return await D.fetch_demand(conn, company="", so_type="all")
     out = _run(go)
-    # FG: 500 pouches pending (100 kg) + internal 50 kg = 150 kg; 10 kg SFG
-    # in stock -> 140 kg to make = 700 pouches x 0.2 kg (the active BOM, per
-    # pouch since all_sku.uom is 0.2) = 140 kg cashew.
+    # FG: 500 pouches pending (100 kg); the internal SO's 50 kg is the same
+    # demand, so the larger, 100 kg, counts; 10 kg SFG in stock -> 90 kg to
+    # make = 450 pouches x 0.2 kg (the active BOM, per pouch since
+    # all_sku.uom is 0.2) = 90 kg cashew.
     fg = next(f for f in out["fgs"] if f["name"] == FG)
-    assert (fg["pending_kg"], fg["sfg"]["used_kg"], fg["to_make_kg"]) == (150, 10, 140)
+    assert (fg["pending_kg"], fg["sfg"]["used_kg"], fg["to_make_kg"]) == (100, 10, 90)
     assert (fg["bom"]["bom_id"], fg["bom"]["basis"]) == (1, "units")
     cashew = _material(out, "Cashew W320")
     # Stock 30 - 5 used = 25; on order: TR-1 40 - 25 received = 15 (fully
     # received and deleted POs left out).
     assert (cashew["needed_kg"], cashew["in_stock_kg"], cashew["on_order_kg"], cashew["to_order_kg"]) == \
-        (140, 25, 15, 100)
+        (90, 25, 15, 50)
     almond = _material(out, "Almond 27/30")
     assert (almond["needed_kg"], almond["in_stock_kg"], almond["on_order_kg"], almond["to_order_kg"]) == \
         (40, 5, 20, 15)
     assert out["summary"]["sfg_map"] is True
-    assert out["notes"] == []
+    assert out["notes"] == [D._CHAIN_NOTE]
 
 
 def test_company_and_so_type_narrow_the_demand_and_the_pos(seeded_stock):
@@ -249,5 +251,27 @@ def test_missing_sfg_map_and_stock_tables_are_notes_not_errors(seeded_stock):
         return await D.fetch_demand(conn, company="", so_type="all")
     out = _run(go)
     assert out["summary"]["sfg_map"] is False
-    assert len(out["notes"]) == 2
+    assert len(out["notes"]) == 3                    # the chain note + the two missing tables
     assert _material(out, "Cashew W320")["in_stock_kg"] == 0
+
+
+def test_all_sku_types_decide_what_is_made_in_house(seeded_stock):
+    """Cashew W320 has a BOM of its own here. Typed rm in all_sku it is bought
+    and stays an RM to order; typed sfg it is made in-house, so its own RM is
+    what is needed instead."""
+    async def go(conn):
+        await _seed(conn)
+        await conn.execute("INSERT INTO bom_header (fg_sku_name, entity, version, is_active) "
+                           "VALUES ('Cashew W320', 'cfpl', 1, TRUE)")
+        await conn.execute("INSERT INTO bom_line (bom_id, line_number, material_sku_name, item_type, "
+                           "quantity_per_unit, uom, loss_pct) VALUES (3, 1, 'Raw Cashew', 'rm', 1.25, 'kg', 0)")
+        bought = await D.fetch_demand(conn, company="CFPL", so_type="all")
+        await conn.execute("UPDATE all_sku SET item_type = 'sfg' WHERE particulars = 'Cashew W320'")
+        made = await D.fetch_demand(conn, company="CFPL", so_type="all")
+        return bought, made
+    bought, made = _run(go)
+    assert _material(bought, "Cashew W320")["needed_kg"] == 90
+    assert all(m["name"] != "Raw Cashew" for m in bought["materials"])
+    assert all(m["name"] != "Cashew W320" for m in made["materials"])
+    # 90 kg of cashew to make, less its 25 kg in stock, x 1.25 kg raw per kg.
+    assert _material(made, "Raw Cashew")["needed_kg"] == 81.25

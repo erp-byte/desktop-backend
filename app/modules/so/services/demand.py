@@ -25,11 +25,25 @@ packs (kg / uom); otherwise it is the kg. need = multiplier x quantity_per_unit
 / (1 - loss%/100), as in fulfillment_v2.
 
 Names are matched by cosine similarity (name_match). EVERY STOCK ITEM IS
-COUNTED ONCE: each Stock Take item goes to the single FG, SFG or RM name it
-scores highest against (FG names only take items typed FG; ties go FG, then
-SFG, then RM, then alphabetical). Each open PO line goes to the one RM name it
-matches best. A name's stock is then shared out among the FG rows needing it,
-largest need first.
+COUNTED ONCE: each Stock Take item goes to the single FG, in-house item, SFG or
+RM name it scores highest against (top-level FG names only take items typed FG;
+ties go FG, in-house, SFG, RM, then alphabetical). Each open PO line goes to
+the one RM name it matches best. A name's stock is then shared out among the
+rows needing it, largest need first.
+
+THE CHAIN (added 14 Dec 2026, the user's request). An FG's BOM often names an
+item Candor makes itself (a semi-finished bar, roasted bulk, a 100 g pack in a
+hamper), and that item has its own BOM and, usually, an internal SO. Such a
+line is not RM to order: the item gets its own row, linked to the FGs needing
+it, and its own BOM gives the RM, level after level. A line's item is "made in
+house" when it has an active BOM and all_sku types it FG/SFG (or not at all),
+or when it has an internal SO; a bought RM that merely has a BOM stays RM.
+
+An item's INTERNAL SO and what its customer SOs and parent FGs need of it are
+the same demand (the internal SO is Candor's order to make it), so the row
+counts the larger of the two, never both: demand = max(customer SOs + parent
+FGs' need, internal SOs). The same holds for an RM sold as it is on an internal
+SO. The Pending FG figure still adds up the SO lines as they stand.
 """
 from __future__ import annotations
 
@@ -48,8 +62,17 @@ log = logging.getLogger(__name__)
 
 SO_TYPES = ("all", "customer", "internal")
 _INTERNAL = re.compile(r"\binternal\b", re.I)
-_CATEGORY_ORDER = {"fg": 0, "sfg": 1, "rm": 2}
+_CATEGORY_ORDER = {"fg": 0, "made": 1, "sfg": 2, "rm": 3}
 _NOT_COSTED = ("no_kg", "no_bom", "no_rm_lines")
+_MADE_TYPES = frozenset({"fg", "sfg"})
+# BOM lines entered in grams (32 on RDS, e.g. "20 gm" per kg of namkeen).
+_GRAMS = frozenset({"g", "gm", "gms", "gram", "grams", "gr", "grm"})
+# A BOM whose RM lines add up to more than this many kg per kg of what it makes
+# is flagged: a hamper's "1 kg" per 100 g pack reads 10x the real need.
+_RATIO_FLAG = 1.5
+_CHAIN_NOTE = ("Items made in-house (SFGs, bulk, packs inside hampers) are followed to their own BOM "
+               "instead of being listed as RM to order, and an item's internal SO counts as the same "
+               "demand as the customer SOs and FG articles needing it: the larger is counted, not both.")
 
 
 def is_internal(customer) -> bool:
@@ -80,12 +103,23 @@ def _r3(v: float) -> float:
     return round(float(v or 0), 3)
 
 
+def _kg(v: float) -> str:
+    """kg for a note: 1,234.5 (no trailing zeros, no exponent)."""
+    return f"{_r3(v):,.3f}".rstrip("0").rstrip(".")
+
+
+def _line_kg(qty, uom) -> float:
+    q = float(qty or 0)
+    return q / 1000 if str(uom or "").strip().lower() in _GRAMS else q
+
+
 def _iso(v) -> Any:
     return v.isoformat() if isinstance(v, (date, datetime)) else v
 
 
 class _Fg:
-    """One FG article of one company, and what the calculation found for it."""
+    """One article of one company: an FG on the SOs, an item made in-house that
+    an FG's BOM needs, or both; and what the calculation found for it."""
 
     def __init__(self, fid: int, name: str, company: str, direct: bool):
         self.id = fid
@@ -94,7 +128,15 @@ class _Fg:
         self.direct = direct
         self.key = normalise(name)
         self.so_lines: list[dict] = []
-        self.pending_kg = 0.0
+        self.pending_kg = 0.0      # the SO lines' kg as they stand
+        self.cust_kg = 0.0         # ... of which customer SOs
+        self.int_kg = 0.0          # ... of which internal SOs
+        self.parent_kg = 0.0       # what parent FGs' BOMs need of it
+        self.parents: list[dict] = []
+        self.has_parent = False    # some BOM in the chain names it (static)
+        self.lines_plan: list[tuple[dict, "_Fg | None"]] = []  # BOM rm line -> child row or None (RM)
+        self.demand = 0.0
+        self.counted: float | None = None  # direct RM rows: kg counted after linking
         self.no_kg_lines = 0
         self.fg_used = 0.0
         self.fg_items: list[dict] = []
@@ -108,30 +150,39 @@ class _Fg:
 
     @property
     def after_fg(self) -> float:
-        return max(0.0, self.pending_kg - self.fg_used)
+        return max(0.0, self.demand - self.fg_used)
 
     @property
     def to_make(self) -> float:
         return max(0.0, self.after_fg - self.sfg_used)
 
 
-def _group(rows: list[dict], line_types: dict) -> list[_Fg]:
+def _group(rows: list[dict], line_types: dict, made) -> list[_Fg]:
     groups: dict[tuple, _Fg] = {}
     for r in rows:
         name = str(r.get("Description") or "").strip()
         if not name:
             continue
         company = str(r.get("Company") or "").strip().upper()
-        direct = str(line_types.get(r.get("so_line_id")) or "").strip().lower() == "rm"
-        k = (company, normalise(name), direct)
+        key = normalise(name)
+        # An item made in-house is costed through its BOM even when the SO
+        # line sells it typed RM (roasted seeds on an internal SO).
+        direct = (str(line_types.get(r.get("so_line_id")) or "").strip().lower() == "rm"
+                  and not made(key))
+        k = (company, key, direct)
         g = groups.get(k)
         if g is None:
             g = groups[k] = _Fg(len(groups), name, company, direct)
         kg = r.get("Total Kg") if r.get("Uom") is not None else None
+        internal = is_internal(r.get("Customer Name"))
         if kg is None:
             g.no_kg_lines += 1
         else:
             g.pending_kg += float(kg)
+            if internal:
+                g.int_kg += float(kg)
+            else:
+                g.cust_kg += float(kg)
         g.so_lines.append({
             "so_line_id": r.get("so_line_id"),
             "so_no": r.get("SO No"),
@@ -216,17 +267,10 @@ def _assign_stock(stock: list[dict], indexes: dict[str, NameIndex]) -> dict[tupl
     return pools
 
 
-def _share(groups: list[_Fg], pool_kg: float, need, give) -> None:
-    """Hand pool_kg to the groups, largest need first (ties by company)."""
-    left = pool_kg
-    for g in sorted(groups, key=lambda g: (-need(g), g.company, g.id)):
-        used = min(need(g), left)
-        give(g, used)
-        left -= used
-
-
 def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_lines: list[dict],
-                 sfg_rows: list[dict] | None, line_types: dict, fg_uom: dict) -> dict[str, Any]:
+                 sfg_rows: list[dict] | None, line_types: dict, fg_uom: dict,
+                 sku_types: dict[str, set] | None = None,
+                 internal_articles: Iterable[str] | None = None) -> dict[str, Any]:
     """The page's whole answer from already-fetched inputs (see the module docstring).
 
     rows       pending_orders.pending_rows output, already filtered
@@ -236,108 +280,277 @@ def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_li
     sfg_rows   sfg_canonical_map rows [{entity, fg_norm, sfg_name}], None when the table is missing
     line_types {so_line_id: so_line.item_type}
     fg_uom     {fg name lower-cased: all_sku.uom}
+    sku_types  {name_match.normalise(all_sku.particulars): {item_type, ...}}; None = unknown,
+               then only an internal SO marks an item as made in-house
+    internal_articles  names on internal SOs before the SO-type filter (default: from rows),
+               so "made in-house" does not change with the filter
     """
-    groups = _group(rows, line_types)
-    fg_groups = [g for g in groups if not g.direct]
     sfg_of = _sfg_lookup(sfg_rows)
     pick_bom = _bom_picker(boms)
+    bom_keys = {normalise(b.get("fg_sku_name")) for b in boms if b.get("lines")}
+    if internal_articles is None:
+        internal_articles = [r.get("Description") for r in rows if is_internal(r.get("Customer Name"))]
+    internal_keys = {normalise(str(n or "")) for n in internal_articles}
 
-    # Names to match stock against: FG names, their SFGs, every RM that a
-    # chosen BOM lists, and RM sold as it is.
-    rm_names: list[str] = []
-    for g in groups:
-        if g.direct:
-            rm_names.append(g.name)
-            continue
+    def made(key: str) -> bool:
+        if key not in bom_keys:
+            return False
+        if key in internal_keys:
+            return True
+        if sku_types is None:
+            return False
+        t = sku_types.get(key)
+        return t is None or bool(t & _MADE_TYPES)
+
+    groups = _group(rows, line_types, made)
+    directs = [g for g in groups if g.direct]
+    nodes: dict[tuple[str, str], _Fg] = {(g.company, g.key): g for g in groups if not g.direct}
+    next_id = len(groups)
+
+    def attach_bom(g: _Fg) -> None:
         g.sfg_status, g.sfg_name = sfg_of(g.name, g.company.lower())
         picked = pick_bom(g.name, g.company.lower())
-        if picked:
-            b, sc = picked
-            uom = fg_uom.get(str(b.get("fg_sku_name") or "").strip().lower(),
-                             fg_uom.get(g.name.strip().lower()))
-            try:
-                uom = float(uom) if uom is not None else None
-            except (TypeError, ValueError):
-                uom = None
-            per_pack = uom is not None and uom > 0 and abs(uom - 1.0) >= 1e-9
-            g.bom = {"bom_id": b.get("bom_id"), "fg_sku_name": b.get("fg_sku_name"),
-                     "entity": b.get("entity"), "version": b.get("version"), "score": sc,
-                     "basis": "units" if per_pack else "kg", "fg_uom": uom,
-                     "lines": [ln for ln in b.get("lines") or []
-                               if str(ln.get("item_type") or "").strip().lower() == "rm"]}
-            rm_names.extend(ln.get("material") for ln in g.bom["lines"])
+        if not picked:
+            return
+        b, sc = picked
+        uom = fg_uom.get(str(b.get("fg_sku_name") or "").strip().lower(),
+                         fg_uom.get(g.name.strip().lower()))
+        try:
+            uom = float(uom) if uom is not None else None
+        except (TypeError, ValueError):
+            uom = None
+        per_pack = uom is not None and uom > 0 and abs(uom - 1.0) >= 1e-9
+        g.bom = {"bom_id": b.get("bom_id"), "fg_sku_name": b.get("fg_sku_name"),
+                 "entity": b.get("entity"), "version": b.get("version"), "score": sc,
+                 "basis": "units" if per_pack else "kg", "fg_uom": uom,
+                 "lines": [ln for ln in b.get("lines") or []
+                           if str(ln.get("item_type") or "").strip().lower() == "rm"]}
 
-    indexes = {"fg": NameIndex(g.name for g in fg_groups),
-               "sfg": NameIndex(g.sfg_name for g in fg_groups if g.sfg_name),
+    # The chain: every row's BOM lines, a line naming an item made in-house
+    # becoming that item's own row (one per company), as deep as it goes.
+    queue = list(nodes.values())
+    i = 0
+    while i < len(queue):
+        g = queue[i]
+        i += 1
+        attach_bom(g)
+        for ln in (g.bom or {}).get("lines", []):
+            k = normalise(ln.get("material"))
+            if not k or k == g.key or not made(k):
+                g.lines_plan.append((ln, None))
+                continue
+            child = nodes.get((g.company, k))
+            if child is None:
+                child = nodes[(g.company, k)] = _Fg(next_id, str(ln.get("material")).strip(), g.company, False)
+                next_id += 1
+                queue.append(child)
+            child.has_parent = True
+            g.lines_plan.append((ln, child))
+
+    # A BOM loop (A needs B, B needs A) is cut where it closes: that line is
+    # counted as RM and the row says so.
+    state: dict[int, int] = {}
+
+    def visit(n: _Fg) -> None:
+        state[n.id] = 1
+        for idx, (ln, child) in enumerate(n.lines_plan):
+            if child is None:
+                continue
+            if state.get(child.id) == 1:
+                n.lines_plan[idx] = (ln, None)
+                n.issues.append(f"BOM loop: {child.name} leads back to {n.name}; that line is counted as RM.")
+            elif child.id not in state:
+                visit(child)
+        state[n.id] = 2
+
+    for n in list(nodes.values()):
+        if n.id not in state:
+            visit(n)
+
+    rm_names = [ln.get("material") for n in nodes.values() for ln, c in n.lines_plan if c is None]
+    rm_names += [g.name for g in directs]
+    roots = [n for n in nodes.values() if not n.has_parent]
+    indexes = {"fg": NameIndex(n.name for n in roots),
+               "made": NameIndex(n.name for n in nodes.values() if n.has_parent),
+               "sfg": NameIndex(n.sfg_name for n in nodes.values() if n.sfg_name),
                "rm": NameIndex(rm_names)}
     pools = _assign_stock(stock, indexes)
+    left = {k: sum(it["kg"] for it in items) for k, items in pools.items()}
 
-    # FG stock, then SFG stock, shared out per name.
-    by_fg: dict[str, list[_Fg]] = defaultdict(list)
-    for g in fg_groups:
-        by_fg[g.key].append(g)
-    for key, gs in by_fg.items():
-        items = pools.get(("fg", key), [])
-        for g in gs:
-            g.fg_items = items
+    def take(pool: tuple[str, str], want: float) -> float:
+        used = min(want, left.get(pool, 0.0))
+        left[pool] = left.get(pool, 0.0) - used
+        return used
 
-        def give_fg(g, used):
-            g.fg_used = used
-        _share(gs, sum(i["kg"] for i in items), lambda g: g.pending_kg, give_fg)
-
-    by_sfg: dict[str, list[_Fg]] = defaultdict(list)
-    for g in fg_groups:
-        if g.sfg_name:
-            by_sfg[normalise(g.sfg_name)].append(g)
-    for key, gs in by_sfg.items():
-        items = pools.get(("sfg", key), [])
-        for g in gs:
-            g.sfg_items = items
-
-        def give_sfg(g, used):
-            g.sfg_used = used
-        _share(gs, sum(i["kg"] for i in items), lambda g: g.after_fg, give_sfg)
-
-    # RM needed, per material.
     materials: dict[str, dict] = {}
 
     def material(name: str) -> dict:
         key = normalise(name)
         m = materials.get(key)
         if m is None:
-            m = materials[key] = {"key": key, "name": name, "needed_kg": 0.0, "fgs": []}
+            m = materials[key] = {"key": key, "name": name, "needed_kg": 0.0, "fgs": [],
+                                  "int_direct": 0.0, "direct_rows": []}
         return m
 
-    for g in groups:
+    def pack_kg(child: _Fg) -> float | None:
+        w = (child.bom or {}).get("fg_uom") or fg_uom.get(child.name.strip().lower())
+        try:
+            w = float(w) if w is not None else None
+        except (TypeError, ValueError):
+            return None
+        return w if w and w > 0 and abs(w - 1.0) >= 1e-9 else None
+
+    def line_kgs(n: _Fg, per_unit: float) -> dict[int, float]:
+        """kg per unit for each BOM line of n (by id), after two fixes to the
+        BOM as written: an RM the BOM lists beside an in-house item that is made
+        of it is counted once, through that item (0 here); and pack lines of a
+        box given in kg (1 kg of a 100 g pack) are read as pack counts when kg
+        makes the box far heavier than it is and pack counts make it what it is."""
+        inside: dict[str, str] = {}
+        for ln, child in n.lines_plan:
+            if child is not None and child.bom:
+                for cl in child.bom["lines"]:
+                    inside.setdefault(normalise(cl.get("material")), child.name)
+        kgs: dict[int, float] = {}
+        twice: dict[str, list[str]] = defaultdict(list)
+        for ln, child in n.lines_plan:
+            k = normalise(ln.get("material"))
+            if child is None and k in inside:
+                kgs[id(ln)] = 0.0
+                twice[inside[k]].append(str(ln.get("material")))
+            else:
+                kgs[id(ln)] = _line_kg(ln.get("qty"), ln.get("uom"))
+        for name, mats in twice.items():
+            n.issues.append(f"Also in {name}'s own BOM, so counted there, not twice: " + ", ".join(mats))
+
+        def per_kg(k: dict[int, float]) -> float:
+            return sum(k[id(ln)] / (1 - float(ln.get("loss_pct") or 0) / 100)
+                       for ln, _ in n.lines_plan if float(ln.get("loss_pct") or 0) < 100) / per_unit
+
+        if per_kg(kgs) > _RATIO_FLAG:
+            packs: dict[int, float] = {}
+            read = []
+            for ln, child in n.lines_plan:
+                q = float(ln.get("qty") or 0)
+                w = pack_kg(child) if child is not None else None
+                if (w is not None and q >= 1 and abs(q - round(q)) < 1e-9
+                        and str(ln.get("uom") or "").strip().lower() not in _GRAMS):
+                    packs[id(ln)] = q * w
+                    read.append(f"{child.name} {q:g} x {_kg(w)} kg")
+            if packs and per_kg({**kgs, **packs}) <= _RATIO_FLAG:
+                kgs.update(packs)
+                n.issues.append("The BOM gives the packs inside this article in kg, which would make it far "
+                                "heavier than it is, so they are read as pack counts: " + "; ".join(read)
+                                + ". Fix the BOM's quantities.")
+        ratio = per_kg(kgs)
+        if ratio > _RATIO_FLAG:
+            n.issues.append(f"This BOM's RM lines add up to {ratio:.2f} kg per kg of "
+                            f"{n.name}; check the BOM's quantities (the RM here may be overstated).")
+        return kgs
+
+    def explode(n: _Fg) -> None:
+        if not n.bom:
+            return
+        per_unit = n.bom["fg_uom"] if n.bom["basis"] == "units" else 1.0
+        mult = n.to_make / per_unit
+        kgs = line_kgs(n, per_unit)
+        made_here = []
+        for ln, child in n.lines_plan:
+            qty = kgs[id(ln)]
+            loss = float(ln.get("loss_pct") or 0)
+            if loss >= 100:
+                n.issues.append(f"BOM line {ln.get('material')}: loss {loss:g}% leaves nothing, not counted")
+                continue
+            need = mult * qty / (1 - loss / 100)
+            n.rm.append({"material": ln.get("material"), "key": normalise(ln.get("material")),
+                         "qty_per_unit": float(ln.get("qty") or 0), "loss_pct": loss, "uom": ln.get("uom"),
+                         "need_kg": _r3(need)})
+            if need <= 0:
+                continue
+            if child is not None:
+                child.parent_kg += need
+                child.parents.append({"id": n.id, "name": n.name, "need_kg": need})
+                made_here.append(f"{child.name} {_kg(need)} kg")
+                continue
+            m = material(ln.get("material"))
+            m["needed_kg"] += need
+            m["fgs"].append({"fg_id": n.id, "name": n.name, "company": n.company,
+                             "need_kg": _r3(need), "direct": False})
+        if made_here:
+            n.issues.append("Made in-house, costed on its own row: " + "; ".join(made_here))
+
+    # Parents before children (a row's demand needs every parent's), each wave
+    # largest demand first so shared stock goes where most is needed.
+    indeg = defaultdict(int)
+    for n in nodes.values():
+        for _, c in n.lines_plan:
+            if c is not None:
+                indeg[c.id] += 1
+    wave = [n for n in nodes.values() if indeg[n.id] == 0]
+    while wave:
+        for n in wave:
+            n.demand = max(n.cust_kg + n.parent_kg, n.int_kg)
+        for n in sorted(wave, key=lambda n: (-n.demand, n.company, n.id)):
+            own = ("made" if n.has_parent else "fg", n.key)
+            n.fg_items = pools.get(own, [])
+            n.fg_used = take(own, n.demand)
+            if n.sfg_name:
+                sk = ("sfg", normalise(n.sfg_name))
+                n.sfg_items = pools.get(sk, [])
+                n.sfg_used = take(sk, n.after_fg)
+            explode(n)
+        nxt = []
+        for n in wave:
+            for _, c in n.lines_plan:
+                if c is not None:
+                    indeg[c.id] -= 1
+                    if indeg[c.id] == 0:
+                        nxt.append(c)
+        wave = nxt
+
+    for n in nodes.values():
+        if n.parents:
+            n.issues.insert(0, "Needed for " + "; ".join(f"{p['name']} ({_kg(p['need_kg'])} kg)" for p in n.parents))
+        other = n.cust_kg + n.parent_kg
+        if n.int_kg > 0 and other > 0:
+            n.issues.append(f"The internal SO ({_kg(n.int_kg)} kg) and the customer SOs / FG articles needing "
+                            f"this item ({_kg(other)} kg) are the same demand: the larger, {_kg(n.demand)} kg, "
+                            "is counted, not both.")
+
+    # RM sold as it is. Internal SOs for an RM overlap what FGs and customers
+    # need of it: the larger counts.
+    for g in directs:
         if g.no_kg_lines:
             g.issues.append(f"{g.no_kg_lines} SO line{'s' if g.no_kg_lines != 1 else ''} with no kg "
                             "per unit, not counted")
-        if g.direct:
-            if g.pending_kg > 0:
-                m = material(g.name)
-                m["needed_kg"] += g.pending_kg
-                m["fgs"].append({"fg_id": g.id, "name": g.name, "company": g.company,
-                                 "need_kg": _r3(g.pending_kg), "direct": True})
+        if g.pending_kg <= 0:
             continue
-        if not g.bom:
+        m = material(g.name)
+        m["needed_kg"] += g.cust_kg
+        m["int_direct"] += g.int_kg
+        entry = {"fg_id": g.id, "name": g.name, "company": g.company,
+                 "need_kg": _r3(g.pending_kg), "direct": True}
+        m["fgs"].append(entry)
+        m["direct_rows"].append((g, entry))
+    for m in materials.values():
+        if m["int_direct"] <= 0:
             continue
-        fg_uom_v = g.bom["fg_uom"]
-        mult = g.to_make / fg_uom_v if g.bom["basis"] == "units" else g.to_make
-        for ln in g.bom["lines"]:
-            qty = float(ln.get("qty") or 0)
-            loss = float(ln.get("loss_pct") or 0)
-            if loss >= 100:
-                g.issues.append(f"BOM line {ln.get('material')}: loss {loss:g}% leaves nothing, not counted")
-                continue
-            need = mult * qty / (1 - loss / 100)
-            g.rm.append({"material": ln.get("material"), "key": normalise(ln.get("material")),
-                         "qty_per_unit": qty, "loss_pct": loss, "uom": ln.get("uom"),
-                         "need_kg": _r3(need)})
-            if need > 0:
-                m = material(ln.get("material"))
-                m["needed_kg"] += need
-                m["fgs"].append({"fg_id": g.id, "name": g.name, "company": g.company,
-                                 "need_kg": _r3(need), "direct": False})
+        other = m["needed_kg"]
+        extra = max(0.0, m["int_direct"] - other)
+        share = extra / m["int_direct"]
+        for g, entry in m["direct_rows"]:
+            g.counted = g.cust_kg + g.int_kg * share
+            entry["need_kg"] = _r3(g.counted)
+            if g.int_kg > 0 and other > 0:
+                g.issues.append(f"The internal SO ({_kg(m['int_direct'])} kg) and the FG articles / customer SOs "
+                                f"needing this RM ({_kg(other)} kg) are the same demand: the larger, "
+                                f"{_kg(max(other, m['int_direct']))} kg, is counted, not both.")
+        m["needed_kg"] += extra
+
+    for n in nodes.values():
+        if n.no_kg_lines:
+            n.issues.append(f"{n.no_kg_lines} SO line{'s' if n.no_kg_lines != 1 else ''} with no kg "
+                            "per unit, not counted")
 
     # Open POs, each line to its best RM.
     orders: dict[str, list[dict]] = defaultdict(list)
@@ -370,43 +583,43 @@ def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_li
     out_materials.sort(key=lambda m: (-m["to_order_kg"], -m["needed_kg"], m["name"].lower()))
 
     out_fgs = []
-    for g in groups:
-        if g.direct:
-            status = "rm_direct" if g.pending_kg > 0 else "no_kg"
-        elif g.pending_kg <= 0:
+    to_make_total = 0.0
+    for g in directs:
+        counted = g.pending_kg if g.counted is None else g.counted
+        to_make_total += counted
+        out_fgs.append(_fg_out(g, "rm_direct" if g.pending_kg > 0 else "no_kg", g.pending_kg, counted))
+    for n in nodes.values():
+        if not n.so_lines and n.demand <= 0:
+            continue  # an in-house item nothing needs now
+        if n.demand <= 0:
             status = "no_kg"
-        elif g.to_make <= 0:
+        elif n.to_make <= 0:
             status = "covered"
-        elif not g.bom:
+        elif not n.bom:
             status = "no_bom"
-        elif not g.bom["lines"]:
+        elif not n.bom["lines"]:
             status = "no_rm_lines"
         else:
             status = "ok"
-        bom = None if not g.bom else {k: v for k, v in g.bom.items() if k != "lines"}
-        out_fgs.append({
-            "id": g.id, "name": g.name, "company": g.company, "status": status,
-            "pending_kg": _r3(g.pending_kg), "no_kg_lines": g.no_kg_lines,
-            "so_lines": g.so_lines,
-            "fg_stock": {"used_kg": _r3(g.fg_used), "items": g.fg_items},
-            "sfg": {"name": g.sfg_name, "status": "rm_direct" if g.direct else g.sfg_status,
-                    "used_kg": _r3(g.sfg_used), "items": g.sfg_items},
-            "to_make_kg": _r3(g.pending_kg if g.direct else g.to_make),
-            "bom": bom, "rm": g.rm, "issues": g.issues,
-        })
+        # The summary's To make counts each kg once: a row's own share only,
+        # not the part its parent FGs already count.
+        own = max(0.0, n.demand - n.parent_kg)
+        to_make_total += n.to_make * (own / n.demand) if n.demand > 0 else 0.0
+        out_fgs.append(_fg_out(n, status, n.demand, n.to_make))
     out_fgs.sort(key=lambda f: (-f["pending_kg"], f["name"].lower(), f["company"]))
 
     not_costed = [f for f in out_fgs if f["status"] in _NOT_COSTED]
+    chained = any(n.has_parent for n in nodes.values()) or any(n.int_kg > 0 and n.cust_kg > 0 for n in nodes.values())
     return {
-        "notes": [],
+        "notes": [_CHAIN_NOTE] if chained else [],
         "threshold": name_match.THRESHOLD,
         "summary": {
-            "fg_articles": len(out_fgs),
+            "fg_articles": sum(1 for f in out_fgs if f["so_lines"]),
             "so_lines": sum(len(f["so_lines"]) for f in out_fgs),
-            "pending_kg": _r3(sum(f["pending_kg"] for f in out_fgs)),
+            "pending_kg": _r3(sum(g.pending_kg for g in groups)),
             "fg_stock_used_kg": _r3(sum(f["fg_stock"]["used_kg"] for f in out_fgs)),
             "sfg_stock_used_kg": _r3(sum(f["sfg"]["used_kg"] for f in out_fgs)),
-            "to_make_kg": _r3(sum(f["to_make_kg"] for f in out_fgs)),
+            "to_make_kg": _r3(to_make_total),
             "not_costed": len(not_costed),
             "not_costed_kg": _r3(sum(f["to_make_kg"] for f in not_costed)),
             "materials": len(out_materials),
@@ -424,6 +637,20 @@ def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_li
     }
 
 
+def _fg_out(g: _Fg, status: str, pending: float, to_make: float) -> dict:
+    bom = None if not g.bom else {k: v for k, v in g.bom.items() if k != "lines"}
+    return {
+        "id": g.id, "name": g.name, "company": g.company, "status": status,
+        "pending_kg": _r3(pending), "no_kg_lines": g.no_kg_lines,
+        "so_lines": g.so_lines,
+        "fg_stock": {"used_kg": _r3(g.fg_used), "items": g.fg_items},
+        "sfg": {"name": g.sfg_name, "status": "rm_direct" if g.direct else g.sfg_status,
+                "used_kg": _r3(g.sfg_used), "items": g.sfg_items},
+        "to_make_kg": _r3(to_make),
+        "bom": bom, "rm": g.rm, "issues": g.issues,
+    }
+
+
 # ── Reads ────────────────────────────────────────────────────────────────────
 
 _LINE_TYPES_SQL = "SELECT so_line_id, item_type FROM so_line WHERE so_line_id = ANY($1::int[])"
@@ -437,6 +664,10 @@ SELECT h.bom_id, h.fg_sku_name, h.entity, h.version,
  WHERE h.is_active
  ORDER BY h.bom_id, l.line_number
 """
+
+# Every catalogue row's type, to tell an item made in-house (fg / sfg) from a
+# bought RM that happens to have a BOM.
+_SKU_TYPES_SQL = "SELECT particulars, item_type FROM all_sku WHERE particulars IS NOT NULL"
 
 _FG_UOM_SQL = """
 SELECT lower(btrim(particulars)) AS name, uom
@@ -488,8 +719,10 @@ async def fetch_demand(conn, *, company: str = "", so_type: str = "all") -> dict
 
     lines, dispatches, plans, _ = await pending_orders.fetch_inputs(conn)
     today = date.today()
-    rows = pending_orders.pending_rows(lines, dispatches, plans, today, include_dispatched=False)
-    rows = filter_rows(rows, company=company, so_type=so_type)
+    all_rows = pending_orders.pending_rows(lines, dispatches, plans, today, include_dispatched=False)
+    rows = filter_rows(all_rows, company=company, so_type=so_type)
+    # Internal SOs mark an item as made in-house whichever SO type is shown.
+    internal_articles = {r.get("Description") for r in all_rows if is_internal(r.get("Customer Name"))}
 
     ids = [r["so_line_id"] for r in rows]
     line_types = {r["so_line_id"]: r["item_type"] for r in await conn.fetch(_LINE_TYPES_SQL, ids)}
@@ -500,9 +733,14 @@ async def fetch_demand(conn, *, company: str = "", so_type: str = "all") -> dict
     sfg_rows = await _fetch_sfg_rows(conn)
     stock = await latest_stock_service.fetch_item_totals(conn)
     po_lines = [dict(r) for r in await conn.fetch(_OPEN_PO_SQL, (company or "").strip().lower())]
+    sku_types: dict[str, set] = defaultdict(set)
+    for r in await conn.fetch(_SKU_TYPES_SQL):
+        t = str(r["item_type"] or "").strip().lower()
+        sku_types[normalise(r["particulars"])].update([t] if t else [])
 
     out = build_demand(rows, stock=stock or [], boms=boms, po_lines=po_lines,
-                       sfg_rows=sfg_rows, line_types=line_types, fg_uom=fg_uom)
+                       sfg_rows=sfg_rows, line_types=line_types, fg_uom=fg_uom,
+                       sku_types=dict(sku_types), internal_articles=internal_articles)
     if sfg_rows is None:
         out["notes"].append("The SFG map (sfg_canonical_map) is not on this database, "
                             "so no SFG stock was taken off.")
