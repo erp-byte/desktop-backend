@@ -462,3 +462,18 @@ def test_pack_lines_that_are_not_whole_packs_stay_kg_and_flagged():
     box = fg_row(out, "Gift Box 300g")
     assert any("per kg" in i for i in box["issues"])
     assert material(out, "Almond 27/30")["needed_kg"] == pytest.approx(150)
+
+
+def test_pack_counts_that_leave_the_article_far_lighter_are_not_used():
+    # A per-kg assortment of 8 kinds of 33 g stuffed dates, each entered as
+    # 1 kg: as pieces it would weigh 0.26 kg per kg, no better than 8 kg, so
+    # the lines stay kg and the BOM is flagged.
+    kinds = [f"Stuffed Date {i}" for i in range(8)]
+    boms = [bom(1, "Date Assortment", [(k, "rm", 1, 0) for k in kinds])]
+    boms += [bom(2 + i, k, [("Medjoul Dates", "rm", 0.033, 0)]) for i, k in enumerate(kinds)]
+    t = types(Date_Assortment={"fg"}, **{k.replace(" ", "_"): {"fg"} for k in kinds})
+    out = chain([row(1, "Date Assortment", 10)], boms=boms, fg_uom={k.lower(): 0.033 for k in kinds}, sku_types=t)
+    issues = fg_row(out, "Date Assortment")["issues"]
+    assert not any("pack counts" in i for i in issues)
+    assert any("per kg" in i for i in issues)
+    assert material(out, "Medjoul Dates")["needed_kg"] == pytest.approx(80)

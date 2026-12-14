@@ -405,7 +405,8 @@ def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_li
         BOM as written: an RM the BOM lists beside an in-house item that is made
         of it is counted once, through that item (0 here); and pack lines of a
         box given in kg (1 kg of a 100 g pack) are read as pack counts when kg
-        makes the box far heavier than it is and pack counts make it what it is."""
+        makes the box far heavier than it is and pack counts bring it close to
+        its own weight (within the same 1.5x either way)."""
         inside: dict[str, str] = {}
         for ln, child in n.lines_plan:
             if child is not None and child.bom:
@@ -437,7 +438,7 @@ def build_demand(rows: list[dict], *, stock: list[dict], boms: list[dict], po_li
                         and str(ln.get("uom") or "").strip().lower() not in _GRAMS):
                     packs[id(ln)] = q * w
                     read.append(f"{child.name} {q:g} x {_kg(w)} kg")
-            if packs and per_kg({**kgs, **packs}) <= _RATIO_FLAG:
+            if packs and 1 / _RATIO_FLAG <= per_kg({**kgs, **packs}) <= _RATIO_FLAG:
                 kgs.update(packs)
                 n.issues.append("The BOM gives the packs inside this article in kg, which would make it far "
                                 "heavier than it is, so they are read as pack counts: " + "; ".join(read)
