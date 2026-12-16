@@ -192,6 +192,38 @@ def test_the_count_matches_the_section():
     assert resp.total == 3 and len(resp.items) == 2 and resp.total_pages == 2
 
 
+def _add_po(txn: str, status: str, address: str, boxes: list[datetime]) -> None:
+    async def go():
+        pool = await _pool()
+        try:
+            await pool.execute(
+                "INSERT INTO po_header (transaction_no, entity, po_number, po_date, status, "
+                "consignee_address) VALUES ($1, 'cfpl', $1, $2, $3, $4)",
+                txn, date(2026, 11, 5), status, address)
+            for n, at in enumerate(boxes, 1):
+                await pool.execute(
+                    "INSERT INTO po_box (box_id, transaction_no, line_number, net_weight, created_at) "
+                    "VALUES ($1, $2, 1, 10, $3)", f"{txn}-{n}", txn, at)
+        finally:
+            await pool.close()
+    asyncio.run(go())
+
+
+def test_a_no_po_entry_counts_as_received():
+    """An IMS entry copied with no PO (scratch/ims_boxes_to_erp.py --no-po) holds
+    boxes that already came in: Completed, tagged NO PO, never Site / Pending."""
+    _add_po("NOPO-CFPL-TR-1", "NO PO", W202, [_at(14)])
+    completed = {i.transaction_no: i.status for i in _list(section="completed", site="W202").items}
+    assert completed["NOPO-CFPL-TR-1"] == "NO PO"
+    for section in ("site", "pending"):
+        assert "NOPO-CFPL-TR-1" not in _txns(_list(section=section, site="W202"))
+
+
+def test_a_no_po_entry_with_no_box_is_not_completed():
+    _add_po("NOPO-CFPL-TR-2", "NO PO", W202, [])
+    assert "NOPO-CFPL-TR-2" not in _txns(_list(section="completed", site="W202"))
+
+
 # ── Every location's POs, the user's own first (all_sites) ──────────────────
 
 @pytest.fixture

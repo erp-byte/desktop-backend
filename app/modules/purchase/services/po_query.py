@@ -89,12 +89,13 @@ _WEIGHT_MATCH_FACTOR = 0.99
 # Pending section, tagged partially received. The status is refreshed on every
 # box change (receipt_match.refresh_receiving_status) and the row's tag is that same
 # status, so the section and the tag agree. A status claiming receipt with no box
-# behind it does not count.
+# behind it does not count. An IMS entry copied with no PO ('NO PO',
+# receipt_match.NO_PO_STATUS) is goods already in: Completed too.
 _RECEIVED_PREDICATE = (
     "EXISTS (SELECT 1 FROM po_box b WHERE b.transaction_no = po_header.transaction_no)"
 )
 _COMPLETE_PREDICATE = (
-    "po_header.status IN ('fully received', 'extra received') AND " + _RECEIVED_PREDICATE
+    "po_header.status IN ('fully received', 'extra received', 'NO PO') AND " + _RECEIVED_PREDICATE
 )
 
 # When the PO's last box was entered; NULL while none is.

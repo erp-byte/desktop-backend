@@ -28,6 +28,11 @@ from __future__ import annotations
 
 from app.modules.purchase.services.po_query import _WEIGHT_MATCH_FACTOR
 
+# An IMS entry that no ERP PO carries, copied onto a PO of its own
+# (scratch/ims_boxes_to_erp.py --no-po): its boxes came in, but against no order.
+# Kept as is by refresh_receiving_status; Material In shows it as Completed.
+NO_PO_STATUS = "NO PO"
+
 # Held until the transaction commits: section numbers, box numbers and box ids
 # are each "the next free one", so two saves on one PO must not interleave.
 BOX_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('po_box:' || $1))"
@@ -102,6 +107,6 @@ async def refresh_receiving_status(conn, transaction_no: str) -> None:
     lines = [line_match(r) for r in await conn.fetch(LINE_RECEIPT_SQL, transaction_no)]
     status = receiving_status(lines)
     await conn.execute(
-        "UPDATE po_header SET status = $2 WHERE transaction_no = $1",
-        transaction_no, status,
+        "UPDATE po_header SET status = $2 WHERE transaction_no = $1 AND status IS DISTINCT FROM $3",
+        transaction_no, status, NO_PO_STATUS,
     )
