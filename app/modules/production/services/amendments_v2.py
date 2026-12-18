@@ -79,6 +79,9 @@ STATUS_WITHDRAWN      = 'withdrawn'
 
 TERMINAL_STATUSES = frozenset({STATUS_APPLIED, STATUS_REJECTED, STATUS_WITHDRAWN})
 
+# Requests that act on one job card when approved (2026-12-17).
+_CARD_ACTION_TYPES = frozenset({'stop_process', 'force_unlock'})
+
 # Which request types need a SECOND checker (rather than going directly
 # from pending_review -> approved on the first approval). Drives whether
 # the first approve() advances to pending_final or to approved.
@@ -145,6 +148,23 @@ async def create_amendment(conn, *, request_type: str,
     payload_error = _validate_payload(request_type, payload)
     if payload_error:
         return payload_error
+
+    # A stop / force-unlock request acts on one job card when it is approved, so
+    # it must name one, and a second request for the same card while the first
+    # still waits would only be approved twice.
+    if request_type in _CARD_ACTION_TYPES:
+        if job_card_id is None:
+            return {"error": "invalid_payload",
+                    "message": "Say which job card this request is for."}
+        waiting = await conn.fetchval(
+            "SELECT request_id FROM bom_amendment_request_v2 "
+            "WHERE request_type = $1 AND job_card_id = $2 "
+            "AND status IN ('pending_review', 'pending_final') LIMIT 1",
+            request_type, job_card_id,
+        )
+        if waiting is not None:
+            return {"error": "already_requested", "request_id": waiting,
+                    "message": f"Request #{waiting} for this job card is still waiting for approval."}
 
     async def _insert():
         return await conn.fetchrow(
@@ -405,7 +425,8 @@ class _AmendmentApplyError(Exception):
 
 async def approve_amendment(conn, *, request_id: int,
                             checker_user_id: int,
-                            note: str | None = None) -> dict:
+                            note: str | None = None,
+                            checker_name: str | None = None) -> dict:
     """Advance the amendment by one approval step. If the request_type
     requires only one checker, the first approval goes pending_review ->
     approved and the apply step runs. If the request type requires two
@@ -508,7 +529,7 @@ async def approve_amendment(conn, *, request_id: int,
 
     # If final-approved, run the apply step in the same txn.
     if updated["status"] == STATUS_APPROVED:
-        apply_result = await _apply_amendment(conn, dict(updated))
+        apply_result = await _apply_amendment(conn, dict(updated), checker_name)
         if apply_result.get("error"):
             # C1: raise so the surrounding asyncpg txn (router-owned)
             # rolls back the status flip and any partial side-effects.
@@ -609,10 +630,65 @@ async def withdraw_amendment(conn, *, request_id: int,
 # Apply (per-type side effects)
 # ---------------------------------------------------------------------------
 
-async def _apply_amendment(conn, amendment: dict) -> dict:
+def _request_reason(amendment: dict, payload: dict) -> str:
+    reason = (payload.get("reason") or amendment.get("reason") or "").strip()
+    return f"{reason} (request #{amendment['request_id']})" if reason else \
+        f"Request #{amendment['request_id']}"
+
+
+async def _apply_force_unlock(conn, amendment: dict, payload: dict,
+                              checker_name: str | None) -> dict:
+    """The production head approved a force-unlock request: unlock the card now,
+    in the approval's transaction (2026-12-17; approving used to change nothing
+    and the /force-unlock endpoint never read the request). A card that got
+    unlocked on its own in the meantime needs nothing more."""
+    from app.modules.production.services.job_card_v2 import force_unlock
+    jid = amendment.get("job_card_id")
+    if jid is None:
+        return {"error": "missing_job_card", "message": "This request names no job card."}
+    res = await force_unlock(conn, job_card_id=jid,
+                             authority=checker_name or "production head",
+                             reason=_request_reason(amendment, payload))
+    if res.get("error") == "not_locked":
+        return {"applied": True, "noop_reason": "already_unlocked", "job_card_id": jid}
+    if res.get("error"):
+        return {"error": res["error"],
+                "message": res.get("message") or "The job card could not be unlocked."}
+    return {"applied": True, "force_unlocked": True, "job_card_id": jid,
+            "unlocked_job_card_ids": [jid]}
+
+
+async def _apply_stop_process(conn, amendment: dict, payload: dict,
+                              checker_name: str | None) -> dict:
+    """The production head approved a stop request: stop the card now, exactly
+    as the /stop endpoint does, in the approval's transaction."""
+    from app.modules.production.services import jc_bom_changes
+    from app.modules.production.services.job_card_v2 import stop_job_card
+    from app.modules.production.services.refusals import ServiceRefusal
+    jid = amendment.get("job_card_id")
+    if jid is None:
+        return {"error": "missing_job_card", "message": "This request names no job card."}
+    try:
+        await jc_bom_changes.lock_line_for_card(conn, jid)
+        res = await stop_job_card(conn, job_card_id=jid,
+                                  reason=_request_reason(amendment, payload),
+                                  stopped_by=checker_name,
+                                  request_id=amendment["request_id"])
+    except ServiceRefusal as refusal:
+        res = refusal.result
+    if res.get("error"):
+        return {"error": res["error"],
+                "message": res.get("message") or "The job card could not be stopped."}
+    released = res.get("unlocked_job_card_id")
+    return {"applied": True, "stopped": True, "job_card_id": jid,
+            "unlocked_job_card_ids": [released] if released else []}
+
+
+async def _apply_amendment(conn, amendment: dict, checker_name: str | None = None) -> dict:
     """Dispatch the side effects matching `amendment['request_type']`.
     Returns a dict that includes `applied_version` (for BOM amends) or
     error info. Caller is responsible for flipping status to 'applied'.
+    `checker_name` is who approved it (the force-unlock / stop audit fields).
     """
     rt = amendment["request_type"]
     payload = amendment["payload_jsonb"] or {}
@@ -640,12 +716,9 @@ async def _apply_amendment(conn, amendment: dict) -> dict:
     if rt == 'plan_field_change':
         return await _apply_plan_field_change(conn, payload)
     if rt == 'stop_process':
-        # stop_process is executed by the /stop endpoint; this row is the
-        # audit token. No side effect here.
-        return {"applied": True, "noop_reason": "consumed_at_stop_time"}
+        return await _apply_stop_process(conn, amendment, payload, checker_name)
     if rt == 'force_unlock':
-        # Same pattern - the /force-unlock endpoint reads this row.
-        return {"applied": True, "noop_reason": "consumed_at_force_unlock_time"}
+        return await _apply_force_unlock(conn, amendment, payload, checker_name)
     if rt == 'uom_correction':
         return await _apply_uom_correction(conn, payload)
     if rt == 'ncr_disposition':

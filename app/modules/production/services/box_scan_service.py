@@ -443,6 +443,7 @@ async def scan_box(conn, *, job_card_id: int, code: str,
     scan = dict(row)
     # A box sent for another job card was refused above, so `stores` is this one's.
     scan["stores"] = _stores_ref(stores) if stores else None
+    await after_box_change(conn, job_card_id, arrived=True, in_transaction=False)
     return {"scanned": True, "scan": scan}
 
 
@@ -513,6 +514,7 @@ async def print_boxes(conn, *, job_card_id: int, article: str, boxes: list[dict]
         out.append({"box_code": carton_id, "box_number": c["box_number"], "article": name,
                     "net_weight": c["net_weight"], "gross_weight": c["gross_weight"],
                     "count": c["count"], "lot_number": c["lot_number"]})
+    await after_box_change(conn, job_card_id, arrived=True)
     return {"job_card_id": job_card_id, "job_card_number": jc["job_card_number"],
             "entity": jc["entity"], "boxes": out}
 
@@ -567,4 +569,94 @@ async def delete_scan(conn, *, job_card_id: int, code: str) -> dict:
     deleted = int(res.split()[-1]) if res.startswith("DELETE") else 0
     if deleted == 0:
         return {"error": "scan_not_found", "code": code}
+    await after_box_change(conn, job_card_id, arrived=False)
     return {"deleted": True, "count": deleted}
+
+
+async def after_box_change(conn, job_card_id: int, *, arrived: bool,
+                           in_transaction: bool = True) -> None:
+    """A box was scanned or printed onto the card (`arrived`) or taken off it.
+    The indent's issued qty follows the boxes, and a box arriving means the
+    card's material is received, which START waits for (2026-12-17). scan_box
+    runs outside a transaction, so it asks for one here."""
+    from app.modules.production.services.job_card_v2 import mark_material_received
+
+    async def _apply():
+        await refresh_indent_issued(conn, job_card_id)
+        if arrived:
+            await mark_material_received(conn, job_card_id)
+
+    if in_transaction:
+        await _apply()
+    else:
+        async with conn.transaction():
+            await _apply()
+
+
+# Indent units a box's net kg can be counted in, and the factor from kg.
+_KG_FACTOR = {"KGS": 1.0, "KG": 1.0, "GMS": 1000.0}
+_INDENT_TABLES = (("job_card_rm_indent_v2", "rm_indent_id"),
+                  ("job_card_pm_indent_v2", "pm_indent_id"))
+
+
+def indent_status(issued: float, gross: float) -> str:
+    if gross > 0 and issued >= gross - 0.0005:
+        return "fulfilled"
+    return "partial" if issued > 0 else "pending"
+
+
+async def refresh_indent_issued(conn, job_card_id: int) -> list[dict]:
+    """Issued qty on this card's RM / PM indent = what has come onto the card.
+
+    Box scans used to change nothing here (2026-12-17). Now each indent row's
+    issued_qty is the net kg of the boxes scanned on the card's Raw Material tab
+    (Manual print included) whose article is the row's material — case and
+    repeated spaces ignored — plus any box attached by receive-material
+    (scanned_box_ids) that isn't also a scan. Only rows kept in KGS or GMS take
+    box weights; a NOS / ROLL row is left as it is. A row is rewritten only when
+    its qty changes, so a manual "fulfilled" stays until the qty moves. Status
+    follows the qty: fulfilled at the gross qty, partial above 0, else pending.
+    Returns the rows it changed. Run it inside a transaction.
+    """
+    from app.modules.production.services.jc_bom_changes import loose_key
+    scans = await conn.fetch(
+        "SELECT box_id, sfg_box_id, article, net_weight FROM jc_box_scan WHERE job_card_id = $1",
+        job_card_id,
+    )
+    kg_by_article: dict[str, float] = {}
+    scanned_codes: set[str] = set()
+    for sc in scans:
+        key = loose_key(sc["article"])
+        kg_by_article[key] = kg_by_article.get(key, 0.0) + float(sc["net_weight"] or 0)
+        scanned_codes.update(c for c in (sc["box_id"], sc["sfg_box_id"]) if c)
+
+    changed: list[dict] = []
+    for table, pk in _INDENT_TABLES:
+        rows = await conn.fetch(
+            f"SELECT {pk} AS indent_id, material_sku_name, uom, gross_qty, issued_qty, "
+            f"scanned_box_ids FROM {table} WHERE job_card_id = $1 FOR UPDATE",
+            job_card_id,
+        )
+        for r in rows:
+            factor = _KG_FACTOR.get((r["uom"] or "").strip().upper())
+            if factor is None:
+                continue
+            kg = kg_by_article.get(loose_key(r["material_sku_name"]), 0.0)
+            extra = [b for b in (r["scanned_box_ids"] or []) if b and b not in scanned_codes]
+            if extra:
+                kg += float(await conn.fetchval(
+                    "SELECT COALESCE(SUM(qty_kg), 0) FROM (SELECT DISTINCT ON (box_id) qty_kg "
+                    "FROM po_box WHERE box_id = ANY($1::text[]) ORDER BY box_id) b",
+                    extra) or 0)
+            issued = round(kg * factor, 3)
+            if abs(issued - float(r["issued_qty"] or 0)) < 0.0005:
+                continue
+            status = indent_status(issued, float(r["gross_qty"] or 0))
+            await conn.execute(
+                f"UPDATE {table} SET issued_qty = $2, status = $3 WHERE {pk} = $1",
+                r["indent_id"], issued, status,
+            )
+            changed.append({"table": table, "indent_id": r["indent_id"],
+                            "material_sku_name": r["material_sku_name"],
+                            "issued_qty": issued, "status": status})
+    return changed

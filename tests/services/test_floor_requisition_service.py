@@ -287,11 +287,33 @@ def test_acting_on_another_floors_request_is_403():
     assert exc.value.status_code == 403
 
 
-def test_receive_moves_issued_to_received():
+def test_receive_moves_issued_to_received(monkeypatch):
+    received = []
+
+    async def mark(conn, job_card_id):
+        received.append(job_card_id)
+        return True
+    from app.modules.production.services import job_card_v2 as jcv2
+    monkeypatch.setattr(jcv2, "mark_material_received", mark)
     conn = FakeConn(row=_row(status="issued"), update_row=_row(status="received", received_by="Ravi K"))
     out = asyncio.run(svc.receive_requisition(conn, User(), 87654321))
     assert out["status"] == "received"
     assert _update_call(conn)[2] == (87654321, "issued", "Ravi K")
+    # The job card's material is received: START may go ahead (2026-12-17).
+    assert received == [_row()["job_card_id"]]
+
+
+def test_a_refused_receive_marks_nothing(monkeypatch):
+    received = []
+
+    async def mark(conn, job_card_id):
+        received.append(job_card_id)
+        return True
+    from app.modules.production.services import job_card_v2 as jcv2
+    monkeypatch.setattr(jcv2, "mark_material_received", mark)
+    conn = FakeConn(row=_row(status="raised"), update_row=None, status="raised")
+    _refusal(lambda: asyncio.run(svc.receive_requisition(conn, User(), 87654321)))
+    assert received == []
 
 
 def test_cancel_needs_a_reason():

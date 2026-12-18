@@ -3012,6 +3012,108 @@ async def apply_live_job_card_edits(
 # Plan close: derive from JC close
 # ---------------------------------------------------------------------------
 
+# What a plan line's status says about its cards (2026-12-17; lines used to stay
+# 'planned' for good): 'cancelled' with its plan; 'planned' until a card starts
+# (or when it has no live card left to run); 'completed' once every live card is
+# closed and its chains cover the line's kg; otherwise 'in_progress'. Cancelled
+# and stopped cards are soft-deleted (deleted_at), so "live" skips them.
+_REFRESH_PLAN_LINE_SQL = """
+    WITH line AS (
+        SELECT plan_line_id FROM job_card_v2 WHERE job_card_id = $1
+    ), cards AS (
+        SELECT j.status, j.prev_job_card_id, j.planned_qty_kg
+          FROM job_card_v2 j JOIN line ON j.plan_line_id = line.plan_line_id
+         WHERE j.deleted_at IS NULL
+    )
+    UPDATE production_plan_line_v2 pl
+       SET status = CASE
+             WHEN p.status = 'cancelled' THEN 'cancelled'
+             WHEN NOT EXISTS (SELECT 1 FROM cards) THEN 'planned'
+             WHEN NOT EXISTS (SELECT 1 FROM cards WHERE status <> 'closed')
+              AND COALESCE((SELECT SUM(planned_qty_kg) FROM cards
+                             WHERE prev_job_card_id IS NULL), 0)
+                  >= COALESCE(pl.planned_qty_kg, 0) - 0.001 THEN 'completed'
+             WHEN EXISTS (SELECT 1 FROM cards
+                           WHERE status IN ('in_progress', 'completed', 'closed'))
+                  THEN 'in_progress'
+             ELSE 'planned'
+           END
+      FROM line, production_plan_v2 p
+     WHERE pl.plan_line_id = line.plan_line_id
+       AND p.plan_id = pl.plan_id
+"""
+
+
+async def refresh_plan_line_status(conn, job_card_id: int) -> None:
+    """Bring the status of this card's plan line up to date (see above). Called
+    after START, COMPLETE, CLOSE, cancel and stop, inside their transaction."""
+    await conn.execute(_REFRESH_PLAN_LINE_SQL, job_card_id)
+
+
+WIP_CHECKLIST_MAX_ITEMS = 50
+
+
+def merge_wip_checklist(current, ticks: dict, *, actor: str | None, at: str) -> dict:
+    """The Create-WIP checklist after `ticks` ({step job card id: ticked}): a tick
+    records who and when, an untick removes the step. Keys are step job card ids
+    as text (JSON object keys)."""
+    if isinstance(current, str):
+        try:
+            current = json.loads(current)
+        except ValueError:
+            current = {}
+    merged = dict(current) if isinstance(current, dict) else {}
+    for key, on in ticks.items():
+        if on:
+            merged[str(key)] = {"by": actor, "at": at}
+        else:
+            merged.pop(str(key), None)
+    return merged
+
+
+async def save_wip_checklist(conn, *, job_card_id: int, ticks: dict[int, bool],
+                             actor: str | None) -> dict:
+    """Keep the Overview tab's Create-WIP checklist on the card (job_card_v2.
+    wip_checklist, migration 150; the ticks used to live only in the browser and
+    were lost on reload). Refused on a closed or cancelled card."""
+    if not ticks:
+        return {"error": "nothing_to_save", "message": "Tick or untick a step first."}
+    if len(ticks) > WIP_CHECKLIST_MAX_ITEMS:
+        return {"error": "too_many_items",
+                "message": f"At most {WIP_CHECKLIST_MAX_ITEMS} steps at a time."}
+    row = await conn.fetchrow(
+        "SELECT status, wip_checklist FROM job_card_v2 "
+        "WHERE job_card_id = $1 AND deleted_at IS NULL FOR UPDATE",
+        job_card_id,
+    )
+    if not row:
+        return {"error": "job_card_not_found"}
+    if row["status"] in ("closed", "cancelled"):
+        return {"error": "invalid_status",
+                "message": f"This job card is {row['status']}; its checklist can't change."}
+    merged = merge_wip_checklist(row["wip_checklist"], ticks, actor=actor,
+                                 at=datetime.now().astimezone().isoformat(timespec="seconds"))
+    await conn.execute(
+        "UPDATE job_card_v2 SET wip_checklist = $2::jsonb WHERE job_card_id = $1",
+        job_card_id, json.dumps(merged),
+    )
+    return {"saved": True, "job_card_id": job_card_id, "wip_checklist": merged}
+
+
+async def mark_material_received(conn, job_card_id: int) -> bool:
+    """unlocked / assigned -> material_received: the material is on the floor, so
+    START is allowed (2026-12-17). Box scans, requisition and SFG receipts and the
+    card's Material received button call it. Any other status is left alone.
+    True when the card moved."""
+    res = await conn.execute(
+        "UPDATE job_card_v2 SET status = 'material_received' "
+        "WHERE job_card_id = $1 AND deleted_at IS NULL "
+        "AND status IN ('unlocked', 'assigned') AND COALESCE(is_locked, FALSE) = FALSE",
+        job_card_id,
+    )
+    return str(res or "").rsplit(" ", 1)[-1] not in ("0", "")
+
+
 async def maybe_close_plan_from_jcs(conn, plan_id: int) -> bool:
     """If every job_card_v2 on this plan is in a terminal state
     ('closed' or 'cancelled'), flip the plan to 'executed'. Returns True
@@ -4878,9 +4980,11 @@ async def start_job_card(conn, *, job_card_id: int) -> dict:
 
     Transition rules:
         locked        → refused; the prev stage hasn't dispatched material
-        unlocked      → OK (e.g. stage-1 RM not yet received but supervisor
-                            says go ahead — same relaxed gating as v1)
-        assigned      → OK
+        unlocked / assigned → refused (material_not_received): the floor
+                            marks the material received first (2026-12-17;
+                            START used to skip it). Scanning a box onto the
+                            card, receiving a requisition or an SFG box, or
+                            the card's "Material received" button does that.
         material_received → OK
         in_progress / completed / closed / cancelled → refused (idempotent
                             "already there" or terminal state)
@@ -4903,6 +5007,11 @@ async def start_job_card(conn, *, job_card_id: int) -> dict:
     if jc["status"] in ('in_progress', 'completed', 'closed', 'cancelled'):
         return {"error": "invalid_status",
                 "message": f"Cannot start a JC in status '{jc['status']}'"}
+    if jc["status"] != 'material_received':
+        return {"error": "material_not_received",
+                "message": ("Mark the material received before START: scan its boxes on the "
+                            "Raw Material tab, receive the requisition, or press "
+                            "Material received.")}
 
     # Stamp start_time only if not already set — re-starts (which shouldn't
     # happen given the guards above) would otherwise erase the original.
@@ -4928,6 +5037,7 @@ async def start_job_card(conn, *, job_card_id: int) -> dict:
     batch_res = await open_batch(conn, job_card_id=job_card_id, reuse_if_open=True)
     if batch_res.get("error"):
         return batch_res
+    await refresh_plan_line_status(conn, job_card_id)
 
     return {
         "started":     True,
@@ -5409,6 +5519,12 @@ async def complete_job_card(conn, *, job_card_id: int,
     sent_on = await send_on_remaining_output(
         conn, job_card_id, sent_by=completed_by,
         why="Sent on automatically when the stage was completed")
+    # Its own printed SFG boxes have all gone on; the ones it scanned in are used.
+    from app.modules.production.services.sfg_box_service import (
+        consume_received_boxes, sync_dispatched_boxes,
+    )
+    await sync_dispatched_boxes(conn, job_card_id)
+    await consume_received_boxes(conn, job_card_id)
     return {
         "sent_on":        sent_on,
         "unlocked_job_card_ids": (sent_on or {}).get("unlocked_job_card_ids", []),
@@ -5708,6 +5824,7 @@ async def cancel_job_card(conn, *, job_card_id: int,
         job_card_id, deleted_by, reason.strip(), snapshot_json,
     )
     released = await _join_chain_around(conn, jc)
+    await refresh_plan_line_status(conn, job_card_id)
     return {"cancelled": True, "job_card": _serialize(row), "unlocked_job_card_id": released}
 
 
@@ -5825,6 +5942,7 @@ async def stop_job_card(conn, *, job_card_id: int,
         job_card_id, stopped_by, reason.strip(), prefix,
     )
     released = await _join_chain_around(conn, jc) or released
+    await refresh_plan_line_status(conn, job_card_id)
     return {"stopped": True, "job_card": _serialize(row), "unlocked_job_card_id": released,
             "sent_on": sent_on}
 
@@ -5996,6 +6114,9 @@ async def close_job_card(conn, *, job_card_id: int,
         """,
         job_card_id,
     )
+    from app.modules.production.services.sfg_box_service import consume_received_boxes
+    await consume_received_boxes(conn, job_card_id)
+    await refresh_plan_line_status(conn, job_card_id)
     return {"closed": True, "job_card": _serialize(closed), "plan_id": jc["plan_id"],
             "sent_on": sent_on,
             "unlocked_job_card_ids": (sent_on or {}).get("unlocked_job_card_ids", [])}

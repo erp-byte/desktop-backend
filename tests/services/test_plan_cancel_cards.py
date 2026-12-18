@@ -57,9 +57,18 @@ class _Conn:
 
     async def execute(self, sql, *args):
         s = " ".join(sql.split())
+        if s.startswith("UPDATE production_plan_line_v2 SET status = 'cancelled'"):
+            self.cancelled_lines.append(args)
+            return "UPDATE 1"
         assert s.startswith("UPDATE job_card_v2 SET status = 'cancelled'"), s[:70]
         self.cancelled_cards.append(args)
         return "UPDATE 1"
+
+    @property
+    def cancelled_lines(self):
+        if not hasattr(self, "_cancelled_lines"):
+            self._cancelled_lines = []
+        return self._cancelled_lines
 
 
 @pytest.fixture
@@ -168,3 +177,12 @@ async def test_delete_is_refused_once_work_started(released):
 async def test_delete_only_takes_approved_plans(released):
     out = await plan_v2.delete_plan(_Conn(status="draft"), PLAN, reason="x", deleted_by="Asha P")
     assert out["error"] == "not_found_or_invalid_status"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_plans_lines_read_cancelled(released):
+    """Its lines used to stay 'planned' for good (2026-12-17)."""
+    conn = _Conn(status="draft")
+    out = await plan_v2.cancel_plan(conn, PLAN, "Customer cancelled the order")
+    assert out["cancelled"] is True
+    assert conn.cancelled_lines == [(PLAN,)]

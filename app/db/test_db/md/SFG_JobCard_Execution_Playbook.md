@@ -138,6 +138,13 @@ The reviewer must tick **all** of these, with evidence, before the change/slice 
 
 **🔍 Slice 2 Review Gate** — Standard Gate + focus: G2 (Sorting) locked consistently across backend map **and** both FE mappings; checklist persistence round-trips; terminal vs Create-WIP branching correct.
 
+> **Status 2026-12-17 (web).** The checklist is now kept on the card: column
+> `job_card_v2.wip_checklist` (JSONB, migration `150_job_card_gaps.sql`), saved
+> per tick by `PUT /job-cards-v2/{id}/wip-checklist` with
+> `{"ticked": {"<step job card id>": true|false}}`, stored as
+> `{"<id>": {"by", "at"}}` and read back from the card detail. Before
+> migration 150 the route answers 503 `migration_150_missing`.
+
 ---
 
 ## SLICE 3 — The 2-stage routing chain + the SFG seam
@@ -250,6 +257,18 @@ The reviewer must tick **all** of these, with evidence, before the change/slice 
 - [ ] `frontend_replica/src/modules/production/job-card-detail/styles.css` — box/label chip styles.
 
 **End-to-end verification (Slice 6):** close a WIP stage on floor A → enter 3 box weights → print 3 QR labels; physically move boxes to floor B → scan the 3 QRs into the next JC → all accepted, WIP debited, `Σ weights` reconciles; scan a box from a *different* SFG → rejected. For a 2-WIP-stage chain across units, repeat the print→move→scan at each stage.
+
+> **Status 2026-12-17 — the box statuses as they now move.**
+> `PENDING` (saved, label not printed) → `PRINTED` (label printed) →
+> `DISPATCHED` once the box's accounting batch on the producing card is closed
+> (`sfg_box_service.sync_dispatched_boxes`, run on batch close, on card complete
+> and after boxes are added or printed) → `RECEIVED` when the next
+> stage scans it in (a `PRINTED` or `DISPATCHED` box can be received) →
+> `CONSUMED` when the receiving card completes or closes
+> (`consume_received_boxes`). `PENDING`, `PRINTED` and `DISPATCHED` boxes stay
+> editable; `RECEIVED` / `CONSUMED` are locked. Before this, boxes stopped at
+> `RECEIVED`. A scan-receive also marks the receiving card's material received,
+> so its START is offered.
 
 **🔍 Slice 6 Review Gate** — Standard Gate + focus: `Σ box weights` reconciles to the WIP batch (no phantom/short weight); **a box can be received exactly once** (no double-consume across floors/units); the reject path covers wrong-SFG / wrong-source-JC / already-consumed; the QR PDF is non-empty under the *installed* fpdf; both FEs print **and** scan; **the deferred batch/lot fields are left nullable and untouched — not half-wired.**
 

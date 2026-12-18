@@ -1697,7 +1697,10 @@ async def get_order_detail(request: Request, prod_order_id: int, user: AuthUser 
 
 
 class AllocationDecision(BaseModel):
-    allocation_id: int
+    # One of the two: a v1 store_allocation row, or a v2 floor requisition row
+    # (source "floor_requisition" in /store/pending-allocations).
+    allocation_id: int | None = None
+    requisition_id: int | None = None
     decision: str  # approved, rejected, partial
     approved_qty: float | None = None
     rejected_qty: float | None = None
@@ -1708,6 +1711,14 @@ class AllocationDecision(BaseModel):
     quality_grade_required: str | None = None
     expiry_date: str | None = None
     raise_purchase_indent: bool = False
+    note: str | None = Field(None, max_length=500)   # issue note on a floor requisition
+
+    @model_validator(mode="after")
+    def _one_row(self):
+        if (self.allocation_id is None) == (self.requisition_id is None):
+            raise ValueError("Give exactly one of allocation_id (store allocation) or "
+                             "requisition_id (floor requisition).")
+        return self
 
 
 class AllocationRequest(BaseModel):
@@ -1750,7 +1761,9 @@ async def store_pending_allocations(
     size: int = Query(None, ge=1, le=500),
     user: AuthUser = Depends(require_permission("production", "store", action="view")),
 ):
-    """List all pending allocation requests for store team."""
+    """List all pending allocation requests for store team: v1 store
+    allocations, then raised v2 floor requisitions (source "floor_requisition")
+    in the caller's granted places."""
     from app.modules.production.services.store_controller import get_pending_allocations
     if size is not None:
         page_size = size
@@ -1758,7 +1771,7 @@ async def store_pending_allocations(
     async with pool.acquire() as conn:
         return await get_pending_allocations(
             conn, entity=entity, job_card_id=job_card_id,
-            material=material, page=page, page_size=page_size,
+            material=material, page=page, page_size=page_size, user=user,
         )
 
 
@@ -1776,32 +1789,39 @@ async def store_pending_allocations_all(
     async with pool.acquire() as conn:
         result = await get_pending_allocations(
             conn, entity=entity, job_card_id=job_card_id,
-            material=material, page=1, page_size=100000,
+            material=material, page=1, page_size=100000, user=user,
         )
     return result["results"]
 
 
 @router.get("/store/dashboard")
 async def store_dashboard(request: Request, entity: str = Query(...), user: AuthUser = Depends(require_permission("production", "store", action="view"))):
-    """Aggregated store dashboard stats."""
+    """Aggregated store dashboard stats (v2 floor requisitions included)."""
     from app.modules.production.services.store_controller import get_store_dashboard
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
-        return await get_store_dashboard(conn, entity)
+        return await get_store_dashboard(conn, entity, user=user)
 
 
 @router.post("/store/decide")
 async def store_decide(request: Request, body: AllocationRequest, entity: str = Query(...), user: AuthUser = Depends(require_permission("production", "store", action="edit"))):
-    """Submit allocation decisions (approve/reject/partial)."""
+    """Submit allocation decisions (approve/reject/partial). A decision with
+    requisition_id issues (approve / partial) or cancels (reject) that v2 floor
+    requisition through requisition_service; any refusal rolls back them all."""
     from app.modules.production.services.store_controller import decide_allocation
+    from app.modules.floor_requisition.services.requisition_service import RequisitionError
     pool = request.app.state.db_pool
-    async with pool.acquire() as conn:
-        async with deferred_events():
-            async with conn.transaction():
-                result = await decide_allocation(
-                    conn, [d.model_dump() for d in body.decisions],
-                    body.decided_by, entity,
-                )
+    try:
+        async with pool.acquire() as conn:
+            async with deferred_events():
+                async with conn.transaction():
+                    result = await decide_allocation(
+                        conn, [d.model_dump() for d in body.decisions],
+                        body.decided_by, entity, user=user,
+                    )
+    except RequisitionError as exc:
+        raise HTTPException(exc.status, detail={
+            "error": exc.error, "message": exc.message, "details": exc.details}) from None
     return result
 
 
@@ -3420,6 +3440,16 @@ async def yield_summary(
 class DispatchItem(BaseModel):
     job_card_id: int
     dispatch_qty: float
+    # v2 cards go out through the Plan List's FG dispatch by whole batches:
+    # batch_id names one, else dispatch_qty is made of the oldest undispatched
+    # ones. source pins v1/v2 when an id could be either.
+    source: Literal["v1", "v2"] | None = None
+    batch_id: int | None = None
+    num_boxes: int | None = None
+    customer_location: str | None = None
+    vehicle_number: str | None = None
+    transporter: str | None = None
+    transport_location: str | None = None
 
 
 class BulkDispatchRequest(BaseModel):
@@ -3459,7 +3489,8 @@ async def day_end_summary(
     target_date: str = Query(None),
     user: AuthUser = Depends(require_permission("production", "day_end", action="view")),
 ):
-    """Today's completed final-stage job cards with dispatch data."""
+    """Today's (IST) completed final-stage job cards with dispatch data, v2
+    packaging cards included."""
     from app.modules.production.services.day_end import get_day_end_summary
     pool = request.app.state.db_pool
     d = date.fromisoformat(target_date) if target_date else None
@@ -3469,7 +3500,8 @@ async def day_end_summary(
 
 @router.put("/day-end/dispatch")
 async def day_end_dispatch(request: Request, body: BulkDispatchRequest, user: AuthUser = Depends(require_permission("production", "day_end", "dispatch", action="create"))):
-    """Bulk update dispatch quantities for completed job cards."""
+    """Bulk update dispatch quantities for completed job cards. v2 cards are
+    recorded through the Plan List's FG dispatch (fg_dispatch_log_v2 + email)."""
     from app.modules.production.services.day_end import bulk_dispatch
     from app.modules.production.services.refusals import (
         ServiceRefusal, raise_if_refused, to_http,
@@ -3479,7 +3511,8 @@ async def day_end_dispatch(request: Request, body: BulkDispatchRequest, user: Au
         async with pool.acquire() as conn:
             async with conn.transaction():
                 return raise_if_refused(await bulk_dispatch(
-                    conn, [d.model_dump() for d in body.dispatches], body.entity))
+                    conn, [d.model_dump() for d in body.dispatches], body.entity,
+                    dispatched_by=user.full_name or user.phone))
     except ServiceRefusal as refusal:
         # A card with no output, or a qty above it: refused before any write.
         raise to_http(refusal)
@@ -7740,16 +7773,18 @@ class SignOffRequest(BaseModel):
     signed_by_name: str | None = None   # ignored — see above
 
 
-# Who may give each sign-off (agreed 2026-10-24); admins may give any.
-# production_head is the one close_job_card requires: nobody holds that role,
-# and floor managers and admins are the people who have been signing it. QC must
-# also have the card's place in scope.
+# Who may give each sign-off. production_head is the one close_job_card
+# requires, and only the production head gives it (2026-12-17; floor managers
+# and admins used to sign it): admins don't count for it. QC may be signed by QC
+# or an admin, and QC must also have the card's place in scope.
 SIGN_OFF_SIGNERS: dict[str, tuple[str, ...]] = {
-    "production_head": ("floor_manager",),
+    "production_head": ("production_head",),
     "qc_inspector":    ("qc_inspector", "qc_manager"),
 }
+# Sign-offs an admin can't give without holding the role.
+_SIGN_OFF_ROLE_ONLY = frozenset({"production_head"})
 _SIGN_OFF_WHO = {
-    "production_head": "a floor manager or an admin",
+    "production_head": "the production head",
     "qc_inspector":    "QC (a QC inspector or QC manager) or an admin",
 }
 
@@ -7770,7 +7805,7 @@ async def sign_off_v2(
     floors) to cover the card; an empty list is "all allowed".
     """
     from app.modules.production.services.job_card_v2 import add_sign_off
-    from app.modules.production.services.roles import holds_role
+    from app.modules.production.services.roles import holds_role, holds_role_strictly
 
     signers = SIGN_OFF_SIGNERS.get(body.role)
     if signers is None:
@@ -7795,7 +7830,8 @@ async def sign_off_v2(
             if jc_scope is None:
                 raise HTTPException(status_code=404, detail="Job card not found")
 
-            if not await holds_role(conn, user, *signers):
+            role_check = holds_role_strictly if body.role in _SIGN_OFF_ROLE_ONLY else holds_role
+            if not await role_check(conn, user, *signers):
                 raise HTTPException(status_code=403, detail={
                     "error": ("qc_role_required" if body.role == "qc_inspector"
                               else "sign_off_role_required"),
@@ -7902,6 +7938,8 @@ async def start_jc_v2(
         raise HTTPException(status_code=404, detail="Job card not found")
     if result.get("error") == "invalid_status":
         raise HTTPException(status_code=400, detail=result["message"])
+    if result.get("error") == "material_not_received":
+        raise HTTPException(status_code=409, detail=result)
     return result
 
 
@@ -7985,6 +8023,19 @@ async def complete_jc_v2(
     return result
 
 
+async def _require_production_head(conn, user, what: str, *, request_type: str) -> None:
+    """403 unless the user holds the production_head role (admins don't count),
+    telling everyone else how to ask for it instead."""
+    from app.modules.production.services.roles import is_production_head
+    if not await is_production_head(conn, user):
+        raise HTTPException(status_code=403, detail={
+            "error": "production_head_required",
+            "request_type": request_type,
+            "message": (f"Only the production head can {what}. Ask for it on the job "
+                        "card's Amendments tab; it happens when the production head approves."),
+        })
+
+
 @router.put("/job-cards-v2/{job_card_id}/force-unlock")
 async def force_unlock_v2(
     request: Request,
@@ -7993,11 +8044,18 @@ async def force_unlock_v2(
     background_tasks: BackgroundTasks,
     user=Depends(require_permission("production", "job_cards", "force_unlock", action="create")),
 ):
-    """Admin override: flip a locked JC to 'unlocked' regardless of
-    upstream-handoff state. Stamps force_unlocked + audit fields."""
+    """Production head's override: flip a locked JC to 'unlocked' regardless of
+    upstream-handoff state. Stamps force_unlocked + audit fields.
+
+    Only the production head may do it (2026-12-17); being an admin or holding
+    the force_unlock permission is not enough. Anyone else asks for it on the
+    card's Amendments tab (a force_unlock request), and the production head's
+    approval unlocks the card."""
     from app.modules.production.services.job_card_v2 import force_unlock
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
+        await _require_production_head(conn, user, "force unlock a job card",
+                                       request_type="force_unlock")
         # Record-based scope guard: a floor/factory-locked user may only
         # force-unlock a JC on their own floor/factory (admins bypass). The
         # target is resolved from the JC row, closing the query-param scope
@@ -8032,9 +8090,9 @@ async def stop_jc_v2(
     or in_progress. Cancels any open R13 phase first inside the same txn,
     then flips the JC to 'cancelled' with a [STOP_PROCESS]-prefixed reason.
 
-    Approval composition with R8 row 8 (floor_manager maker, admin or
-    production_manager checker) lives at the /amendments layer - this
-    endpoint executes once the request is approved.
+    Only the production head stops a card here (2026-12-17). Anyone else asks
+    for it on the card's Amendments tab (a stop_process request); the production
+    head's approval runs the same stop (amendments_v2._apply_amendment).
 
     The card's plan line is locked first (KEY SHARE, lock-order rule spec 2c):
     the stop locks the previous card, this card and the next one (step order, as
@@ -8049,6 +8107,8 @@ async def stop_jc_v2(
     pool = request.app.state.db_pool
     try:
         async with pool.acquire() as conn:
+            await _require_production_head(conn, user, "stop a job card",
+                                           request_type="stop_process")
             async with conn.transaction():
                 await jc_bom_changes.lock_line_for_card(conn, job_card_id)
                 result = raise_if_refused(await stop_job_card(
@@ -8223,15 +8283,20 @@ async def close_job_card_v2(
     successful close, if every JC on the linked plan has reached a terminal
     state, the plan is auto-flipped to 'executed'.
 
-    `allow_partial=true` skips the sign-off check — admin-only. It does not
-    let a card that isn't completed be closed.
+    `allow_partial=true` used to let an admin close without the sign-off. Only
+    the production head's sign-off closes a card now (2026-12-17), so it is
+    refused.
     """
     from app.modules.production.services.job_card_v2 import (
         close_job_card, maybe_close_plan_from_jcs,
     )
-    allow_partial = bool(body and body.allow_partial)
-    if allow_partial and not user.is_admin:
-        raise HTTPException(status_code=403, detail="allow_partial requires admin")
+    if body and body.allow_partial:
+        raise HTTPException(status_code=403, detail={
+            "error": "sign_off_required",
+            "message": ("A job card closes only with the production head's sign-off; "
+                        "there is no way round it."),
+        })
+    allow_partial = False
 
     pool = request.app.state.db_pool
     plan_closed = False
@@ -8673,6 +8738,84 @@ async def add_remark_v2(
     return r
 
 
+class QcVerificationRequest(BaseModel):
+    """POST /job-cards-v2/{id}/qc-verification — the Quality tab's verdict."""
+    passed:   bool | None = None
+    findings: str | None = Field(default=None, max_length=4000)
+
+
+@router.post("/job-cards-v2/{job_card_id}/qc-verification")
+async def save_qc_verification_v2(
+    request: Request, job_card_id: int, body: QcVerificationRequest,
+    user=Depends(require_permission("production", "job_cards", "quality", action="create")),
+):
+    """Save the QC verdict (PASS / FAIL) and findings on the card's QC row
+    (job_card_qc_v2, card-level) plus a remark for the trail. A PASS with no
+    findings used to save nothing at all (2026-12-17)."""
+    from app.modules.production.services.jc_annexures_v2 import add_remark
+    from app.modules.production.services.job_card_v2 import assert_not_locked, upsert_qc
+    findings = (body.findings or "").strip() or None
+    if body.passed is None and not findings:
+        raise HTTPException(status_code=400, detail={
+            "error": "nothing_to_save", "message": "Choose PASS or FAIL, or write the findings."})
+    actor = _actor_name(user)
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _assert_jc_writable_by_user(conn, job_card_id=job_card_id, user=user)
+            lock_err = await assert_not_locked(conn, job_card_id)
+            if lock_err and lock_err.get("error") == "job_card_not_found":
+                raise HTTPException(status_code=404, detail="Job card not found")
+            _raise_if_locked(lock_err)
+            if lock_err:
+                raise HTTPException(status_code=409, detail=lock_err)
+            saved = await upsert_qc(conn, job_card_id=job_card_id, passed=body.passed,
+                                    findings=findings, inspector_user=actor, recorded_by=actor)
+            verdict = "FAIL" if body.passed is False else ("PASS" if body.passed else "—")
+            remark = await add_remark(
+                conn, job_card_id=job_card_id,
+                remark_type="deviation" if body.passed is False else "corrective_action",
+                content=f"[QC verdict: {verdict}] {findings or '(no findings recorded)'}",
+                recorded_by=actor)
+            if remark.get("error"):
+                raise HTTPException(status_code=400, detail=remark)
+    return {**saved, "remark": remark.get("row")}
+
+
+class WipChecklistRequest(BaseModel):
+    """PUT /job-cards-v2/{id}/wip-checklist — {step job card id: ticked}."""
+    ticked: dict[int, bool]
+
+
+@router.put("/job-cards-v2/{job_card_id}/wip-checklist")
+async def save_wip_checklist_v2(
+    request: Request, job_card_id: int, body: WipChecklistRequest,
+    user=Depends(require_permission("production", "job_cards", "overview", action="start")),
+):
+    """The Overview tab's Create-WIP checklist, kept on the card (it used to be
+    lost on reload). Needs migration 150."""
+    from asyncpg.exceptions import UndefinedColumnError
+    from app.modules.production.services.job_card_v2 import save_wip_checklist
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _assert_jc_writable_by_user(conn, job_card_id=job_card_id, user=user)
+            try:
+                result = await save_wip_checklist(conn, job_card_id=job_card_id,
+                                                  ticks=body.ticked, actor=_actor_name(user))
+            except UndefinedColumnError:
+                raise HTTPException(status_code=503, detail={
+                    "error": "migration_150_missing",
+                    "message": "The checklist can't be saved until migration 150 is run."})
+    if result.get("error") == "job_card_not_found":
+        raise HTTPException(status_code=404, detail="Job card not found")
+    if result.get("error") == "invalid_status":
+        raise HTTPException(status_code=409, detail=result)
+    if result.get("error"):
+        raise HTTPException(status_code=400, detail=result)
+    return result
+
+
 @router.patch("/job-cards-v2/{job_card_id}/remarks/{remark_id}")
 async def patch_remark_v2(
     request: Request, job_card_id: int, remark_id: int,
@@ -9073,31 +9216,16 @@ async def sfg_canonical_search_endpoint(
 async def get_allocations_v2(
     request: Request, job_card_id: int, user=Depends(require_permission("production", "job_cards", action="view")),
 ):
-    """Store allocations recorded against this v2 JC's batch. Reads the
-    shared store_allocation table by joining on batch_number."""
+    """What Stores has given this v2 JC: `allocations` = its floor requisitions
+    (one entry each, with the boxes sent on it), `indents` = its RM / PM indent
+    lines. (store_allocation is written only by v1, so it is not read.)"""
+    from app.modules.production.services.store_controller import get_job_card_v2_allocations
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
-        jc = await conn.fetchrow(
-            "SELECT batch_number FROM job_card_v2 WHERE job_card_id = $1 AND deleted_at IS NULL",
-            job_card_id,
-        )
-        if not jc:
-            raise HTTPException(status_code=404, detail="Job card not found")
-        rows = await conn.fetch(
-            "SELECT * FROM store_allocation WHERE batch_number = $1 ORDER BY allocated_at DESC",
-            jc["batch_number"],
-        )
-
-    def _norm(row):
-        from decimal import Decimal
-        from datetime import datetime as _dt, date as _d
-        out = {}
-        for k, v in dict(row).items():
-            if isinstance(v, Decimal):     out[k] = float(v)
-            elif isinstance(v, (_d, _dt)): out[k] = v.isoformat()
-            else:                          out[k] = v
-        return out
-    return {"job_card_id": job_card_id, "allocations": [_norm(r) for r in rows]}
+        result = await get_job_card_v2_allocations(conn, job_card_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Job card not found")
+    return result
 
 
 @router.get("/job-cards-v2/{job_card_id}/floor-stock-status")
@@ -9225,19 +9353,13 @@ async def receive_material_v2(
                             attached.append({"box_id": box_id, "status": "already_scanned"})
                             continue
                         existing.append(box_id)
+                        # The qty follows from the attached boxes and the card's
+                        # box scans together (refresh_indent_issued below), so a
+                        # box both attached and scanned counts once.
                         await conn.execute(
-                            """
-                            UPDATE job_card_rm_indent_v2
-                               SET scanned_box_ids = $1,
-                                   issued_qty      = COALESCE(issued_qty, 0) + $2,
-                                   status          = CASE
-                                                        WHEN issued_qty + $2 >= gross_qty THEN 'fulfilled'
-                                                        WHEN issued_qty + $2 > 0          THEN 'partial'
-                                                        ELSE status
-                                                      END
-                             WHERE rm_indent_id = $3
-                            """,
-                            existing, float(box["qty_kg"] or 0), indent["rm_indent_id"],
+                            "UPDATE job_card_rm_indent_v2 SET scanned_box_ids = $1 "
+                            "WHERE rm_indent_id = $2",
+                            existing, indent["rm_indent_id"],
                         )
                         attached.append({"box_id": box_id, "status": "attached",
                                          "rm_indent_id": indent["rm_indent_id"]})
@@ -9249,12 +9371,11 @@ async def receive_material_v2(
                     attached.append({"box_id": box_id, "error": "save_failed",
                                      "message": str(exc)})
 
-            if any(a.get("status") == "attached" for a in attached) and \
-               jc["status"] in ('unlocked', 'assigned'):
-                await conn.execute(
-                    "UPDATE job_card_v2 SET status = 'material_received' WHERE job_card_id = $1",
-                    job_card_id,
-                )
+            if any(a.get("status") == "attached" for a in attached):
+                from app.modules.production.services.box_scan_service import refresh_indent_issued
+                from app.modules.production.services.job_card_v2 import mark_material_received
+                await refresh_indent_issued(conn, job_card_id)
+                await mark_material_received(conn, job_card_id)
     return {"received": True, "attached": attached}
 
 
@@ -9263,9 +9384,11 @@ async def acknowledge_material_v2(
     request: Request, job_card_id: int,
     body: AcknowledgeMaterialV2Request, user=Depends(require_permission("production", "job_cards", "receive_material", action="create")),
 ):
-    """Mark RM indent rows on this JC as fulfilled. With `indent_id`,
-    acknowledges just that row; otherwise acknowledges every row on the
-    JC. Moves JC to 'material_received' when applicable."""
+    """The floor says the material is here. Moves the JC to 'material_received'
+    (from unlocked / assigned), which START waits for — the card's "Material
+    received" button. With `indent_id` it also marks that RM indent row
+    fulfilled. Without one it no longer marks every row fulfilled (2026-12-17):
+    the rows' qty comes from the boxes scanned onto the card."""
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -9284,18 +9407,13 @@ async def acknowledge_material_v2(
                 )
                 if r == 'UPDATE 0':
                     raise HTTPException(status_code=404, detail="Indent not found on this JC")
-            else:
-                await conn.execute(
-                    "UPDATE job_card_rm_indent_v2 SET status = 'fulfilled' "
-                    "WHERE job_card_id = $1",
-                    job_card_id,
-                )
 
-            if jc["status"] in ('unlocked', 'assigned'):
-                await conn.execute(
-                    "UPDATE job_card_v2 SET status = 'material_received' WHERE job_card_id = $1",
-                    job_card_id,
-                )
+            from app.modules.production.services.job_card_v2 import mark_material_received
+            if jc["status"] == 'locked':
+                raise HTTPException(status_code=409, detail={
+                    "error": "job_card_locked",
+                    "message": "This job card is still locked: the stage before hasn't sent anything yet."})
+            moved = await mark_material_received(conn, job_card_id)
 
             # Persist the operator's note (if any) as a v2 remark so it
             # lands in the audit trail. Previously this field was
@@ -9316,7 +9434,7 @@ async def acknowledge_material_v2(
                     # Don't let an annexure write break the ack — the
                     # ack itself is the operator's primary action.
                     logger.exception("ack-material: failed to persist notes as remark (jc_id=%d)", job_card_id)
-    return {"acknowledged": True, "job_card_id": job_card_id}
+    return {"acknowledged": True, "job_card_id": job_card_id, "material_received": moved}
 
 
 # ---------------------------------------------------------------------------

@@ -249,11 +249,17 @@ async def issue_requisition(conn, user, requisition_id: int, *, issued_qty: Any,
 
 
 async def receive_requisition(conn, user, requisition_id: int) -> dict[str, Any]:
-    await _load(conn, user, requisition_id)
-    return await _transition(
+    """The floor got what Stores issued. Its job card's material now counts as
+    received (2026-12-17): START waits for that."""
+    row = await _load(conn, user, requisition_id)
+    result = await _transition(
         conn, requisition_id, "issued",
         "status = 'received', received_by = $3, received_at = now()",
         rules.actor_name(user))
+    if row.get("job_card_id"):
+        from app.modules.production.services.job_card_v2 import mark_material_received
+        await mark_material_received(conn, row["job_card_id"])
+    return result
 
 
 async def cancel_requisition(conn, user, requisition_id: int, *,

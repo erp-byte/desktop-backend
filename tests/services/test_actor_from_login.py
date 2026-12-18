@@ -205,29 +205,42 @@ def _sign(user, role="production_head", typed="Production Head Sir", conn=None):
     return asyncio.run(R.sign_off_v2(_req(conn or _Conn(user)), 41, body, user=user))
 
 
-def test_a_floor_manager_signs_as_themselves_whatever_is_typed(signed):
-    _sign(_user("Ravi K", roles=("floor_manager",)))
+def test_the_production_head_signs_as_themselves_whatever_is_typed(signed):
+    _sign(_user("Ravi K", roles=("production_head",)))
     assert signed == [("production_head", "Ravi K")]
 
 
-def test_an_admin_may_sign(signed):
-    _sign(_user("Admin", admin=True))
+def test_the_role_counts_when_it_is_not_the_first_one(signed):
+    _sign(_user("Ravi K", roles=("floor_manager", "production_head")))
+    assert signed == [("production_head", "Ravi K")]
+
+
+def test_an_admin_without_the_role_may_not_sign(signed):
+    """Only the production head gives it (2026-12-17); admins used to."""
+    with pytest.raises(HTTPException) as exc:
+        _sign(_user("Admin", admin=True))
+    assert exc.value.status_code == 403
+    assert signed == []
+
+
+def test_an_admin_holding_the_role_may_sign(signed):
+    _sign(_user("Admin", admin=True, roles=("production_head",)))
     assert signed == [("production_head", "Admin")]
 
 
-@pytest.mark.parametrize("role", ["team_leader", "planner", "qc_inspector"])
+@pytest.mark.parametrize("role", ["floor_manager", "team_leader", "planner", "qc_inspector"])
 def test_others_cannot_give_the_production_head_sign_off(signed, role):
     with pytest.raises(HTTPException) as exc:
         _sign(_user("Someone", roles=(role,)))
     assert exc.value.status_code == 403
     assert exc.value.detail["error"] == "sign_off_role_required"
-    assert "floor manager or an admin" in exc.value.detail["message"]
+    assert "the production head" in exc.value.detail["message"]
     assert signed == []
 
 
 def test_an_unknown_sign_off_role_is_refused(signed):
     with pytest.raises(HTTPException) as exc:
-        _sign(_user("Ravi K", roles=("floor_manager",)), role="plant_manager")
+        _sign(_user("Ravi K", roles=("production_head",)), role="plant_manager")
     assert exc.value.status_code == 400
     assert exc.value.detail["error"] == "unknown_sign_off_role"
 
@@ -260,11 +273,33 @@ def test_force_unlock_records_the_login(monkeypatch):
         seen.update(by=authority, reason=reason)
         return {"error": "not_locked", "message": "JC is already unlocked; nothing to force"}
     monkeypatch.setattr(jcv2, "force_unlock", unlock)
-    user = _user("Ravi K", roles=("floor_manager",), floors=["Roasting Area"], warehouses=["A185"])
+    user = _user("Ravi K", roles=("production_head",), floors=["Roasting Area"], warehouses=["A185"])
     body = R.ForceUnlockV2Request(authority="Plant Manager", reason="Upstream done on paper")
     with pytest.raises(HTTPException):
         asyncio.run(R.force_unlock_v2(_req(_UnlockConn(user)), 41, body, BackgroundTasks(), user=user))
     assert seen == {"by": "Ravi K", "reason": "Upstream done on paper"}
+
+
+@pytest.mark.parametrize("who", [
+    _user("Ravi K", roles=("floor_manager",)),
+    _user("Admin", admin=True),
+])
+def test_only_the_production_head_may_force_unlock(monkeypatch, who):
+    """Anyone else is told to ask for it on the Amendments tab (2026-12-17)."""
+    called = []
+
+    async def unlock(conn, **kw):
+        called.append(kw)
+        return {"force_unlocked": True}
+    monkeypatch.setattr(jcv2, "force_unlock", unlock)
+    body = R.ForceUnlockV2Request(reason="Upstream done on paper")
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(R.force_unlock_v2(_req(_UnlockConn(who)), 41, body, BackgroundTasks(), user=who))
+    assert exc.value.status_code == 403
+    assert exc.value.detail["error"] == "production_head_required"
+    assert exc.value.detail["request_type"] == "force_unlock"
+    assert "Amendments tab" in exc.value.detail["message"]
+    assert called == []
 
 
 def test_force_unlock_needs_no_typed_name():

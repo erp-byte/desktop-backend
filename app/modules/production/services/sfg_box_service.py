@@ -34,9 +34,45 @@ _SFG_INPUT_KINDS = ("SFG", "WIP")
 _BOX_PENDING_STATUS = "PENDING"
 # A cancelled box is neither boxed material nor a label waiting to be printed.
 _BOX_CANCELLED_STATUS = "CANCELLED"
-# A box can be received while it is still PRINTED or (once a dispatch step is
-# wired) DISPATCHED — both are valid pre-receive states.
+# A box can be received while it is still PRINTED or DISPATCHED — both are valid
+# pre-receive states.
 _BOX_RECEIVABLE_STATUSES = ("PRINTED", "DISPATCHED")
+# Statuses the producing card may still edit: everything before the next stage
+# scans the box in (RECEIVED), after which its weight is locked.
+_BOX_EDITABLE_STATUSES = ("PENDING", "PRINTED", "DISPATCHED")
+
+# The box lifecycle past PRINTED (2026-12-17; nothing wrote these two before):
+#   DISPATCHED  printed, and its accounting batch is complete — completing a
+#               batch sends its output on to the next stage — but not scanned
+#               in there yet. A batch reopened by an admin takes its boxes
+#               back to PRINTED.
+#   CONSUMED    scanned into a stage (RECEIVED) that has since completed.
+_SYNC_DISPATCHED_SQL = """
+    UPDATE sfg_box b
+       SET status = CASE WHEN bt.status = 'closed' THEN 'DISPATCHED' ELSE 'PRINTED' END
+      FROM job_card_batch_v2 bt
+     WHERE b.job_card_id = $1 AND b.item_type = 'sfg'
+       AND b.status IN ('PRINTED', 'DISPATCHED')
+       AND bt.batch_id = b.batch_id
+       AND b.status IS DISTINCT FROM
+           CASE WHEN bt.status = 'closed' THEN 'DISPATCHED' ELSE 'PRINTED' END
+"""
+
+
+async def sync_dispatched_boxes(conn, job_card_id: int) -> None:
+    """PRINTED <-> DISPATCHED for this producing card's boxes, from whether their
+    batch is complete. Run after a batch completes, after boxes are made or
+    printed, and when the card completes."""
+    await conn.execute(_SYNC_DISPATCHED_SQL, job_card_id)
+
+
+async def consume_received_boxes(conn, job_card_id: int) -> None:
+    """The boxes this card scanned in (RECEIVED) are CONSUMED once it completes."""
+    await conn.execute(
+        "UPDATE sfg_box SET status = 'CONSUMED' "
+        "WHERE received_into_job_card_id = $1 AND status = 'RECEIVED'",
+        job_card_id,
+    )
 # JC states that have NOT produced anything yet (or are cancelled) → can't box.
 _NOT_PRODUCING_STATUSES = (
     "locked", "unlocked", "assigned", "material_received", "cancelled",
@@ -278,6 +314,7 @@ async def create_wip_boxes(
     # A completed batch whose boxes now weigh more than its FG: FG follows them.
     fg_raised = await _fgb.apply_raises(conn, job_card_id=job_card_id, raises=raises,
                                         actor=created_by)
+    await sync_dispatched_boxes(conn, job_card_id)
 
     logger.info(
         "SFG boxes: JC %s split into %d box(es), Σ=%.3f kg (%s)",
@@ -435,6 +472,10 @@ async def scan_receive_sfg_box(
                 "SFG box scan JC %s: internal_issue_note write failed (scan kept)",
                 downstream_job_card_id,
             )
+    # Boxes arrived: the stage's material is received, so it may START.
+    if accepted:
+        from app.modules.production.services.job_card_v2 import mark_material_received
+        await mark_material_received(conn, downstream_job_card_id)
     # Strip the internal breadcrumb keys (prefixed `_`) from the API payload.
     accepted_public = [
         {k: v for k, v in a.items() if not k.startswith("_")} for a in accepted
@@ -578,9 +619,9 @@ async def update_wip_boxes(conn, job_card_id: int, updates: list[dict],
 
     ``updates``: list of ``{"box_id": str, "net_weight": float, "gross_weight":
     float | None, "batch_code": str | None, "batch_id": int | None, "units":
-    int | None, "mark_printed": bool}``. PENDING or PRINTED boxes of THIS job card
-    (item_type='sfg') are editable — a box already scanned into a downstream stage
-    (RECEIVED/CONSUMED) is weight-locked and lands in ``skipped`` instead. When
+    int | None, "mark_printed": bool}``. PENDING, PRINTED or DISPATCHED boxes of THIS
+    job card (item_type='sfg') are editable — a box already scanned into a downstream
+    stage (RECEIVED/CONSUMED) is weight-locked and lands in ``skipped`` instead. When
     ``mark_printed`` is true (the per-box print action), the box also transitions
     PENDING → PRINTED as its data is saved. MUST run in an outer txn.
 
@@ -665,9 +706,9 @@ async def update_wip_boxes(conn, job_card_id: int, updates: list[dict],
     upd_rows = await conn.fetch(
         "SELECT carton_id, batch_id FROM sfg_box "
         "WHERE job_card_id = $1 AND item_type = 'sfg' "
-        "AND status IN ('PENDING', 'PRINTED') AND carton_id = ANY($2::text[]) "
+        "AND status = ANY($3::text[]) AND carton_id = ANY($2::text[]) "
         "FOR UPDATE",
-        job_card_id, payload_ids,
+        job_card_id, payload_ids, list(_BOX_EDITABLE_STATUSES),
     )
     updatable = {r["carton_id"] for r in upd_rows}
     current_batch = {r["carton_id"]: r["batch_id"] for r in upd_rows}
@@ -714,23 +755,24 @@ async def update_wip_boxes(conn, job_card_id: int, updates: list[dict],
             "WHERE carton_id = $1 AND job_card_id = $2 AND item_type = 'sfg'",
             cid, job_card_id,
         )
-        # The status IN (PENDING,PRINTED) + jc + item_type guard means a wrong-JC,
-        # non-SFG, or already-received box updates 0 rows → reported as skipped,
-        # never a silent cross-tenant write. mark_printed ($8) flips PENDING →
-        # PRINTED as the box's data is saved (the per-box print action); a plain
-        # edit leaves the status untouched.
+        # The editable-status + jc + item_type guard means a wrong-JC, non-SFG, or
+        # already-received box updates 0 rows → reported as skipped, never a
+        # silent cross-tenant write. mark_printed ($8) flips PENDING → PRINTED as
+        # the box's data is saved (the per-box print action); a plain edit leaves
+        # the status untouched. DISPATCHED stays DISPATCHED.
         row = await conn.fetchrow(
             """
             UPDATE sfg_box
                SET net_weight = $3, gross_weight = $4, batch_code = $5,
                    units = $6, batch_id = $7,
-                   status = CASE WHEN $8 THEN 'PRINTED' ELSE status END
+                   status = CASE WHEN $8 AND status = 'PENDING' THEN 'PRINTED' ELSE status END
              WHERE carton_id = $1 AND job_card_id = $2
-               AND item_type = 'sfg' AND status IN ('PENDING', 'PRINTED')
+               AND item_type = 'sfg' AND status = ANY($9::text[])
             RETURNING carton_id AS box_id, net_weight, gross_weight, batch_code,
                       units, batch_id, sfg_code, fg_sku_name, status
             """,
             cid, job_card_id, nw, gw, batch_code, units, batch_id, mark_printed,
+            list(_BOX_EDITABLE_STATUSES),
         )
         if row is None:
             skipped.append({
@@ -753,6 +795,8 @@ async def update_wip_boxes(conn, job_card_id: int, updates: list[dict],
     # A completed batch whose boxes now weigh more than its FG: FG follows them.
     fg_raised = await _fgb.apply_raises(conn, job_card_id=job_card_id, raises=raises,
                                         actor=changed_by)
+    # A box printed into a completed batch is DISPATCHED, not PRINTED.
+    await sync_dispatched_boxes(conn, job_card_id)
 
     logger.info(
         "SFG boxes: JC %s updated %d box(es), skipped %d",

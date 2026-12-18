@@ -24,6 +24,15 @@ from app.modules.production import router as PR
 from app.modules.production.services import box_scan_service as bss
 from app.modules.production.services import ims_box_copy as ibc
 
+
+@pytest.fixture(autouse=True)
+def _no_indent_side_effects(monkeypatch):
+    """The indent / material-received follow-up of a scan has its own tests
+    (test_jc_gaps_material.py); these fakes don't model those tables."""
+    async def _noop(conn, job_card_id, **kw):
+        return None
+    monkeypatch.setattr(bss, "after_box_change", _noop)
+
 DATES = "Wet Dates Zahidi"
 IMS_LABEL = '{"tx":"TR-20251014120000","bi":"91483060-1"}'
 

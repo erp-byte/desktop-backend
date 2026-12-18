@@ -666,6 +666,10 @@ async def close_batch(conn, *, batch_id: int,
                 action="closed"),
         )
 
+    # The batch's printed SFG boxes have gone on with its output: DISPATCHED.
+    from app.modules.production.services.sfg_box_service import sync_dispatched_boxes
+    await sync_dispatched_boxes(conn, resolved_jc_id)
+
     return {
         "closed":              True,
         "batch":               _serialize(updated_batch),

@@ -10,16 +10,19 @@ Mounted at /api/v1/production/amendments. Five endpoints:
 
 The router is intentionally light - all the lifecycle / apply / role-
 matrix logic lives in services/amendments_v2.py. Auth uses
-get_current_user; the role-matrix gate is enforced by checking
-user.role_name against the matrix in this router, NOT in the service
-(service stays HTTP-agnostic).
+get_current_user; the role-matrix gate is enforced by checking all
+the user's roles against the matrix in this router, NOT in the service
+(service stays HTTP-agnostic). Approving a stop_process / force_unlock
+request stops / unlocks its job card in the same transaction; only the
+production head approves those two.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.modules.auth.middleware import get_current_user
+from app.modules.production.services.roles import PRODUCTION_HEAD, holds_role_strictly
 from app.modules.production.services.amendments_v2 import (
     REQUEST_TYPES,
     _AmendmentApplyError,
@@ -62,8 +65,10 @@ _CHECKER_ROLES_FIRST = {
     'permanent_bom_qty_change':   {'planner'},
     'plan_delete':                {'admin', 'production_manager'},
     'plan_field_change':          {'admin', 'production_manager'},
-    'stop_process':               {'admin', 'production_manager'},
-    'force_unlock':               {'admin'},
+    # The production head's own decisions (2026-12-17): approving one stops or
+    # unlocks the card there and then. Admins don't count for these two.
+    'stop_process':               {PRODUCTION_HEAD},
+    'force_unlock':               {PRODUCTION_HEAD},
     'uom_correction':             {'admin'},
     'ncr_disposition':            {'floor_manager'},
     'unbalanced_close_override':  {'admin', 'production_manager'},
@@ -77,9 +82,21 @@ _CHECKER_ROLES_SECOND = {
 }
 
 
-def _has_role(user, allowed: set[str]) -> bool:
-    return (getattr(user, "is_admin", False)
-            or user.role_name in allowed)
+# Request types only the named checker roles may approve or reject; being an
+# admin is not enough.
+_ROLE_ONLY_CHECKS = frozenset({'stop_process', 'force_unlock'})
+
+
+async def _has_role(conn, user, allowed: set[str], *, admins_count: bool = True) -> bool:
+    """Admins (unless `admins_count` is off), and anyone holding one of `allowed`
+    among ALL their roles, not just the first one."""
+    if admins_count and getattr(user, "is_admin", False):
+        return True
+    if not allowed:
+        return False
+    if (getattr(user, "role_name", None) or "") in allowed:
+        return True
+    return await holds_role_strictly(conn, user, *allowed)
 
 
 # ---------------------------------------------------------------------------
@@ -121,20 +138,20 @@ async def create(
                 "allowed": sorted(REQUEST_TYPES),
             },
         )
-    # Role gate: caller must be a valid maker for this request type.
-    allowed_makers = _MAKER_ROLES.get(body.request_type, set())
-    if not _has_role(user, allowed_makers):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "not_authorised_maker",
-                "request_type": body.request_type,
-                "your_role": user.role_name,
-                "allowed_maker_roles": sorted(allowed_makers),
-            },
-        )
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
+        # Role gate: caller must be a valid maker for this request type.
+        allowed_makers = _MAKER_ROLES.get(body.request_type, set())
+        if not await _has_role(conn, user, allowed_makers):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "not_authorised_maker",
+                    "request_type": body.request_type,
+                    "your_role": user.role_name,
+                    "allowed_maker_roles": sorted(allowed_makers),
+                },
+            )
         async with conn.transaction():
             result = await create_amendment(
                 conn,
@@ -149,6 +166,8 @@ async def create(
                                 "payload_missing_key", "payload_invalid_value",
                                 "maker_unknown"):
         raise HTTPException(status_code=400, detail=result)
+    if result.get("error") == "already_requested":
+        raise HTTPException(status_code=409, detail=result)
     return result
 
 
@@ -179,6 +198,7 @@ async def list_(
 async def approve(
     request: Request,
     request_id: int,
+    background_tasks: BackgroundTasks,
     body: AmendmentApproveRequest | None = None,
     user=Depends(get_current_user),
 ):
@@ -215,7 +235,8 @@ async def approve(
                         "error": "invalid_state",
                         "status": row["status"],
                     })
-                if not _has_role(user, expected):
+                if not await _has_role(conn, user, expected,
+                                       admins_count=rt not in _ROLE_ONLY_CHECKS):
                     raise HTTPException(
                         status_code=403,
                         detail={
@@ -231,6 +252,7 @@ async def approve(
                     request_id=request_id,
                     checker_user_id=user.user_id,
                     note=body.note,
+                    checker_name=user.full_name or user.phone,
                 )
         except _AmendmentApplyError as apply_err:
             # C1: the service raised so the txn rolled back. Surface the
@@ -254,7 +276,24 @@ async def approve(
                                 "duplicate_checker", "duplicate_first_checker",
                                 "self_approval_forbidden"):
         raise HTTPException(status_code=409, detail=result)
+    _notify_unlocks(request, background_tasks, user, result.get("apply_result") or {})
     return result
+
+
+def _notify_unlocks(request: Request, background_tasks: BackgroundTasks, user,
+                    applied: dict) -> None:
+    """An approved force unlock / stop released a card: tell its floor, after
+    the commit, the same way the /force-unlock and /stop endpoints do."""
+    ids = applied.get("unlocked_job_card_ids") or []
+    if not ids:
+        return
+    from app.modules.production.router import _notify_unlocked_job_cards
+    if applied.get("force_unlocked"):
+        items = [{"job_card_id": jid, "how": "force_unlock"} for jid in ids]
+    else:
+        items = [{"job_card_id": jid, "from_job_card_id": applied.get("job_card_id"),
+                  "how": "stage_stopped"} for jid in ids]
+    _notify_unlocked_job_cards(request, background_tasks, user, items)
 
 
 @router.post("/{request_id}/reject")
@@ -278,7 +317,8 @@ async def reject(
             rt = row["request_type"]
             permitted = (_CHECKER_ROLES_FIRST.get(rt, set())
                          | _CHECKER_ROLES_SECOND.get(rt, set()))
-            if not _has_role(user, permitted):
+            if not await _has_role(conn, user, permitted,
+                                   admins_count=rt not in _ROLE_ONLY_CHECKS):
                 raise HTTPException(
                     status_code=403,
                     detail={

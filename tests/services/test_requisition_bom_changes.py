@@ -257,6 +257,21 @@ def test_receive_refuses_a_removed_articles_box_and_attaches_the_rest(monkeypatc
 
     monkeypatch.setattr(m, "lock_line_for_card", lock)
     monkeypatch.setattr(m, "removed_keys_for", removed)
+
+    # The issued qty is worked out from the attached boxes afterwards
+    # (box_scan_service.refresh_indent_issued), and the card's material is received.
+    from app.modules.production.services import box_scan_service as bss
+    from app.modules.production.services import job_card_v2 as jcv2
+
+    async def refresh(conn, job_card_id):
+        order.append("refresh")
+        return []
+
+    async def received(conn, job_card_id):
+        order.append("received")
+        return True
+    monkeypatch.setattr(bss, "refresh_indent_issued", refresh)
+    monkeypatch.setattr(jcv2, "mark_material_received", received)
     conn = RecvConn(order)
     pool = SimpleNamespace(acquire=lambda: _Ctx(conn))
     req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=pool)))
@@ -267,5 +282,6 @@ def test_receive_refuses_a_removed_articles_box_and_attaches_the_rest(monkeypatc
                                   "material_sku_name": "Old Salt"}
     assert out["attached"][1] == {"box_id": "BX2", "status": "attached", "rm_indent_id": 12}
     indent_updates = [a for s, a in conn.executed if s.startswith("UPDATE job_card_rm_indent_v2")]
-    assert len(indent_updates) == 1 and indent_updates[0][2] == 12
+    assert len(indent_updates) == 1 and indent_updates[0] == (["BX2"], 12)
     assert order.index("card") < order.index("lock") < order.index("removed_keys") < order.index("box")
+    assert order[-2:] == ["refresh", "received"]

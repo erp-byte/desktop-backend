@@ -1247,6 +1247,15 @@ async def _release_plan_reservations(conn, plan_id: int) -> dict:
     return {"kg": round(kg, 3), "units": round(units, 3)}
 
 
+async def _cancel_plan_lines(conn, plan_id: int) -> None:
+    """A cancelled or deleted plan's lines read 'cancelled' too (2026-12-17; they
+    used to stay 'planned')."""
+    await conn.execute(
+        "UPDATE production_plan_line_v2 SET status = 'cancelled' WHERE plan_id = $1",
+        plan_id,
+    )
+
+
 async def cancel_plan(conn, plan_id: int, reason: str = "", *,
                       cancelled_by: str | None = None) -> dict:
     """Cancel a plan: its job cards are cancelled with it and its lines give
@@ -1277,6 +1286,7 @@ async def cancel_plan(conn, plan_id: int, reason: str = "", *,
         """,
         plan_id, f"[cancelled by {cancelled_by}] {reason}" if cancelled_by else reason,
     )
+    await _cancel_plan_lines(conn, plan_id)
     return {"cancelled": True, "plan": _serialize_row(result),
             "job_cards_cancelled": cards["job_cards_cancelled"], "released": released}
 
@@ -1322,6 +1332,7 @@ async def delete_plan(conn, plan_id: int, *, reason: str, deleted_by: str) -> di
         """,
         plan_id, f"[deleted by {deleted_by or 'unknown'}] {reason}".strip(),
     )
+    await _cancel_plan_lines(conn, plan_id)
     return {"deleted": True, "plan": _serialize_row(result),
             "job_cards_cancelled": cards["job_cards_cancelled"], "released": released}
 

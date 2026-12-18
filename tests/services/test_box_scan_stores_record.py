@@ -19,6 +19,15 @@ from fastapi import HTTPException
 from app.modules.production import router as PR
 from app.modules.production.services import box_scan_service as bss
 
+
+@pytest.fixture(autouse=True)
+def _no_indent_side_effects(monkeypatch):
+    """The indent / material-received follow-up of a scan has its own tests
+    (test_jc_gaps_material.py); these fakes don't model those tables."""
+    async def _noop(conn, job_card_id, **kw):
+        return None
+    monkeypatch.setattr(bss, "after_box_change", _noop)
+
 JC = 75009889
 SEEDS = "Sunflower Seeds Roasted"
 

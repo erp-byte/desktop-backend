@@ -9,14 +9,113 @@ Flow:
      - alternative_offered: off-grade suggested, awaits production acceptance
   3. QR scan gated on store_decision = approved/partial
   4. Floor stock verification for material already on production floor
+
+That is the v1 flow (store_allocation, job_card). For v2 job cards the Stores
+decision is the floor requisition (app/modules/floor_requisition): the pending
+list and dashboard also carry raised requisitions (source "floor_requisition"),
+and a decision on one issues or cancels it through requisition_service, so its
+permission, place and state rules are the ones Floor Requisitions applies.
 """
 
 import logging
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from app.webhooks import events
 
 logger = logging.getLogger(__name__)
+
+IST = ZoneInfo("Asia/Kolkata")
+REQUISITION = "floor_requisition"
+V1_SOURCE = "store_allocation"
+
+
+async def _has_table(conn, name: str) -> bool:
+    return bool(await conn.fetchval("SELECT to_regclass($1::text) IS NOT NULL", name))
+
+
+def _req_cols(alias: str = "fr") -> str:
+    from app.modules.floor_requisition.services.requisition_service import COLS
+    return ", ".join(f"{alias}.{c.strip()}" for c in COLS.split(","))
+
+
+def _requisition_filters(*, entity=None, job_card_id=None, material=None, user=None,
+                         status="raised") -> tuple[str, list]:
+    """WHERE clause over floor_requisition fr JOIN job_card_v2 jc, limited to the
+    caller's granted places as the Floor Requisitions list is."""
+    where: list[str] = []
+    args: list = []
+
+    def add(sql: str, value) -> None:
+        args.append(value)
+        where.append(sql.format(f"${len(args)}"))
+
+    if status:
+        add("fr.status = {}", status)
+    if user is not None:
+        from app.modules.stock_take import place_scope
+        granted_w, granted_f = place_scope.granted(user)
+        if granted_w:
+            add("fr.warehouse = ANY({})", granted_w)
+        if granted_f:
+            add("UPPER(fr.floor) = ANY({})", granted_f)
+    if entity:
+        add("LOWER(jc.entity) = LOWER({})", entity)
+    if job_card_id:
+        add("fr.job_card_id = {}", job_card_id)
+    if material:
+        add("fr.material_sku_name ILIKE {}", f"%{material}%")
+    return (" AND ".join(where) or "TRUE"), args
+
+
+def _pending_requisition_row(r, store_response=None) -> dict:
+    """A raised floor requisition in the shape of a pending allocation row."""
+    from app.modules.floor_requisition.services.requisition_service import row_out
+    row = row_out(r)
+    item_type = (row.get("item_type") or "").strip().lower() or None
+    return {
+        **row,
+        "source": REQUISITION,
+        "allocation_id": None,
+        "indent_type": item_type,
+        "reqd_qty": row["requested_qty"],
+        "unit": row["requested_unit"],
+        "decision": "pending",
+        "created_at": row["raised_at"],
+        "factory": row.get("factory") or row["warehouse"],
+        "store_response": store_response,
+        # v1 enrichment from inventory_batch / offgrade_inventory does not apply.
+        "on_hand_kg": None,
+        "floor_qty": None,
+        "fifo_batches": [],
+        "offgrade_options": [],
+    }
+
+
+async def _pending_requisitions(conn, *, entity, job_card_id, material, user,
+                                limit: int, offset: int) -> tuple[int, list[dict]]:
+    from app.modules.floor_requisition.services.requisition_service import store_responses_by_id
+    where, args = _requisition_filters(entity=entity, job_card_id=job_card_id,
+                                       material=material, user=user)
+    base = "FROM floor_requisition fr JOIN job_card_v2 jc ON jc.job_card_id = fr.job_card_id"
+    total = int(await conn.fetchval(f"SELECT COUNT(*) {base} WHERE {where}", *args) or 0)
+    if limit <= 0 or offset >= total:
+        return total, []
+    n = len(args)
+    rows = await conn.fetch(
+        f"""
+        SELECT {_req_cols()}, jc.job_card_number, jc.fg_sku_name, jc.customer_name,
+               jc.batch_number, jc.process_name, jc.factory, jc.entity,
+               jc.status AS job_card_status
+        {base}
+        WHERE {where}
+        ORDER BY fr.raised_at ASC, fr.requisition_id
+        LIMIT ${n + 1} OFFSET ${n + 2}
+        """,
+        *args, limit, offset,
+    )
+    replies = await store_responses_by_id(conn, [r["requisition_id"] for r in rows])
+    return total, [_pending_requisition_row(r, replies.get(r["requisition_id"])) for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -24,9 +123,39 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 async def get_pending_allocations(conn, *, entity=None, job_card_id=None,
-                                   material=None, page=1, page_size=50) -> dict:
-    """List all indent lines awaiting store decision, enriched with inventory info."""
+                                   material=None, page=1, page_size=50, user=None) -> dict:
+    """List all indent lines awaiting store decision, enriched with inventory info.
 
+    v1 store_allocation rows first (oldest first), then raised v2 floor
+    requisitions (oldest first); one page runs across both."""
+    offset = (page - 1) * page_size
+    has_v1 = await _has_table(conn, "store_allocation") and await _has_table(conn, "job_card")
+    v1_count = 0
+    results = []
+    if has_v1:
+        v1_count, results = await _pending_v1(conn, entity=entity, job_card_id=job_card_id,
+                                              material=material, page_size=page_size,
+                                              offset=offset)
+    v2_count = 0
+    if await _has_table(conn, "floor_requisition"):
+        v2_count, v2_rows = await _pending_requisitions(
+            conn, entity=entity, job_card_id=job_card_id, material=material, user=user,
+            limit=page_size - len(results), offset=max(0, offset - v1_count))
+        results.extend(v2_rows)
+
+    count = v1_count + v2_count
+    return {
+        "results": results,
+        "pagination": {
+            "page": page, "page_size": page_size,
+            "total": count,
+            "total_pages": (count + page_size - 1) // page_size if count else 0,
+        },
+    }
+
+
+async def _pending_v1(conn, *, entity, job_card_id, material, page_size, offset) -> tuple[int, list]:
+    """The v1 store_allocation rows awaiting a decision, enriched."""
     conditions = ["sa.decision = 'pending'"]
     params = []
     idx = 1
@@ -42,9 +171,10 @@ async def get_pending_allocations(conn, *, entity=None, job_card_id=None,
 
     count = await conn.fetchval(
         f"SELECT COUNT(*) FROM store_allocation sa WHERE {where}", *params,
-    )
+    ) or 0
+    if offset >= count:
+        return count, []
 
-    offset = (page - 1) * page_size
     rows = await conn.fetch(
         f"""
         SELECT sa.*, jc.job_card_number, jc.fg_sku_name, jc.customer_name,
@@ -114,52 +244,74 @@ async def get_pending_allocations(conn, *, entity=None, job_card_id=None,
         )
         row['offgrade_options'] = [dict(o) for o in offgrade]
         row['allocation_id'] = r['allocation_id']
+        row['source'] = V1_SOURCE
         results.append(row)
 
-    return {
-        "results": results,
-        "pagination": {
-            "page": page, "page_size": page_size,
-            "total": count,
-            "total_pages": (count + page_size - 1) // page_size if count else 0,
-        },
-    }
+    return count, results
 
 
 # ---------------------------------------------------------------------------
 # Store Dashboard Summary
 # ---------------------------------------------------------------------------
 
-async def get_store_dashboard(conn, entity: str) -> dict:
-    """Aggregated store dashboard stats."""
+async def get_store_dashboard(conn, entity: str, user=None) -> dict:
+    """Aggregated store dashboard stats. The top-level counts add v2 floor
+    requisitions to the v1 allocations: raised = pending, issued today =
+    approved, cancelled today = rejected (whoever cancelled it). The
+    requisition share is also under `floor_requisitions`."""
 
     today = date.today()
 
-    pending = await conn.fetchval(
-        "SELECT COUNT(*) FROM store_allocation WHERE decision = 'pending' AND entity = $1",
-        entity,
-    )
-    approved_today = await conn.fetchval(
-        "SELECT COUNT(*) FROM store_allocation WHERE decision IN ('approved', 'partial') "
-        "AND decided_at::date = $1 AND entity = $2",
-        today, entity,
-    )
-    rejected_today = await conn.fetchval(
-        "SELECT COUNT(*) FROM store_allocation WHERE decision = 'rejected' "
-        "AND decided_at::date = $1 AND entity = $2",
-        today, entity,
-    )
+    pending = approved_today = rejected_today = 0
+    if await _has_table(conn, "store_allocation"):
+        pending = await conn.fetchval(
+            "SELECT COUNT(*) FROM store_allocation WHERE decision = 'pending' AND entity = $1",
+            entity,
+        )
+        approved_today = await conn.fetchval(
+            "SELECT COUNT(*) FROM store_allocation WHERE decision IN ('approved', 'partial') "
+            "AND decided_at::date = $1 AND entity = $2",
+            today, entity,
+        )
+        rejected_today = await conn.fetchval(
+            "SELECT COUNT(*) FROM store_allocation WHERE decision = 'rejected' "
+            "AND decided_at::date = $1 AND entity = $2",
+            today, entity,
+        )
     indents_raised = await conn.fetchval(
         "SELECT COUNT(*) FROM purchase_indent WHERE indent_source = 'store_rejection' "
         "AND created_at::date = $1 AND entity = $2",
         today, entity,
     )
 
+    fr = {"pending": 0, "issued_today": 0, "cancelled_today": 0}
+    if await _has_table(conn, "floor_requisition"):
+        where, args = _requisition_filters(entity=entity, user=user, status=None)
+        n = len(args)
+        row = await conn.fetchrow(
+            f"""
+            SELECT COUNT(*) FILTER (WHERE fr.status = 'raised') AS pending,
+                   COUNT(*) FILTER (WHERE fr.issued_at IS NOT NULL
+                                      AND (fr.issued_at AT TIME ZONE 'Asia/Kolkata')::date
+                                          = ${n + 1}) AS issued_today,
+                   COUNT(*) FILTER (WHERE fr.status = 'cancelled'
+                                      AND (fr.cancelled_at AT TIME ZONE 'Asia/Kolkata')::date
+                                          = ${n + 1}) AS cancelled_today
+              FROM floor_requisition fr
+              JOIN job_card_v2 jc ON jc.job_card_id = fr.job_card_id
+             WHERE {where}
+            """,
+            *args, datetime.now(IST).date(),
+        )
+        if row:
+            fr = {k: int(row[k] or 0) for k in fr}
+
     return {
-        "pending": pending or 0,
-        "approved_today": approved_today or 0,
-        "rejected_today": rejected_today or 0,
+        "pending": (pending or 0) + fr["pending"],
+        "approved_today": (approved_today or 0) + fr["issued_today"],
+        "rejected_today": (rejected_today or 0) + fr["cancelled_today"],
         "indents_raised_today": indents_raised or 0,
+        "floor_requisitions": fr,
     }
 
 
@@ -167,14 +319,71 @@ async def get_store_dashboard(conn, entity: str) -> dict:
 # Decide Allocation (core)
 # ---------------------------------------------------------------------------
 
+def is_requisition_decision(d: dict) -> bool:
+    return d.get('requisition_id') is not None
+
+
+async def _decide_requisition(conn, user, d: dict) -> dict:
+    """approved / partial -> issue the requisition (approved_qty, else the qty
+    asked for); rejected -> cancel it with the reason. Through requisition_service,
+    after the same permission Floor Requisitions' issue / cancel routes demand.
+    Refusals raise RequisitionError (place scope: HTTPException 403)."""
+    from app.modules.auth.services.permission_service import check_permission
+    from app.modules.floor_requisition.services import requisition_service as req_svc
+
+    rid = d['requisition_id']
+    decision = (d.get('decision') or '').strip().lower()
+    if decision in ('approved', 'partial'):
+        action = 'issue'
+    elif decision == 'rejected':
+        action = 'cancel'
+    else:
+        raise req_svc.RequisitionError(
+            400, "decision_invalid",
+            f"A floor requisition can be approved, partial or rejected, not {decision or 'blank'}.",
+            requisition_id=rid)
+    if user is None or not await check_permission(
+            conn, user.role_ids, user.is_admin, "production", "floor_requisitions", None, action,
+            entity=user.entity or None):
+        raise req_svc.RequisitionError(
+            403, "forbidden", f"Permission denied: production/floor_requisitions/{action}",
+            requisition_id=rid)
+
+    if action == 'issue':
+        qty = d.get('approved_qty')
+        if qty is None:
+            if decision == 'partial':
+                raise req_svc.RequisitionError(400, "qty_required",
+                                               "Give the quantity issued for a partial approval.",
+                                               requisition_id=rid)
+            qty = await conn.fetchval(
+                "SELECT requested_qty FROM floor_requisition WHERE requisition_id = $1", rid)
+            if qty is None:
+                raise req_svc._not_found(rid)
+        row = await req_svc.issue_requisition(conn, user, rid, issued_qty=qty,
+                                              issue_note=d.get('note'))
+    else:
+        reason = " - ".join(t.strip() for t in (d.get('rejection_reason'), d.get('rejection_detail'))
+                            if t and t.strip())
+        row = await req_svc.cancel_requisition(conn, user, rid, reason=reason)
+    return {"source": REQUISITION, "requisition_id": rid, "decision": decision,
+            "requisition": row}
+
+
 async def decide_allocation(conn, decisions: list[dict], decided_by: str,
-                             entity: str) -> dict:
-    """Process store decisions for one or more allocation records."""
+                             entity: str, user=None) -> dict:
+    """Process store decisions for one or more allocation records. A decision
+    carrying requisition_id is on a v2 floor requisition (_decide_requisition)."""
 
     processed = 0
     indents_raised = 0
+    requisitions = []
 
     for d in decisions:
+        if is_requisition_decision(d):
+            requisitions.append(await _decide_requisition(conn, user, d))
+            processed += 1
+            continue
         alloc_id = d['allocation_id']
         decision = d['decision']  # approved, rejected, partial
 
@@ -270,16 +479,18 @@ async def decide_allocation(conn, decisions: list[dict], decided_by: str,
         processed += 1
 
     # Update job card store_allocation_status (aggregate of all its allocations)
-    if decisions:
+    v1_decisions = [d for d in decisions if not is_requisition_decision(d)]
+    if v1_decisions:
         jc_ids = list({d.get('_job_card_id') or (await conn.fetchval(
             "SELECT job_card_id FROM store_allocation WHERE allocation_id = $1",
             d['allocation_id'],
-        )) for d in decisions})
+        )) for d in v1_decisions})
         for jc_id in jc_ids:
             if jc_id:
                 await _update_jc_allocation_status(conn, jc_id)
 
-    return {"processed": processed, "indents_raised": indents_raised}
+    return {"processed": processed, "indents_raised": indents_raised,
+            "requisitions": requisitions}
 
 
 async def _update_jc_allocation_status(conn, job_card_id: int):
@@ -473,6 +684,85 @@ async def get_allocation_summary(conn, job_card_id: int) -> dict:
         allocations.append(a)
 
     return {"job_card_id": job_card_id, "allocations": allocations}
+
+
+# ---------------------------------------------------------------------------
+# What Stores has given a v2 job card
+# ---------------------------------------------------------------------------
+
+_V2_INDENTS_SQL = """
+    SELECT 'rm' AS indent_type, rm_indent_id AS indent_id, material_sku_name, uom,
+           reqd_qty, gross_qty, issued_qty, status
+      FROM job_card_rm_indent_v2 WHERE job_card_id = $1
+    UNION ALL
+    SELECT 'pm', pm_indent_id, material_sku_name, uom, reqd_qty, gross_qty, issued_qty, status
+      FROM job_card_pm_indent_v2 WHERE job_card_id = $1
+     ORDER BY 1 DESC, 2
+"""
+
+
+def _num_or_none(v):
+    return float(v) if v is not None else None
+
+
+async def get_job_card_v2_allocations(conn, job_card_id: int) -> dict | None:
+    """A v2 card's floor requisitions (one `allocations` entry each, newest
+    first) with the boxes Stores sent on each, plus its RM / PM indent lines.
+    None when the card does not exist or is deleted."""
+    jc = await conn.fetchrow(
+        "SELECT job_card_id, job_card_number FROM job_card_v2 "
+        "WHERE job_card_id = $1 AND deleted_at IS NULL",
+        job_card_id,
+    )
+    if not jc:
+        return None
+
+    allocations: list[dict] = []
+    if await _has_table(conn, "floor_requisition"):
+        from app.modules.floor_requisition.services.requisition_service import row_out
+        rows = await conn.fetch(
+            f"SELECT {_req_cols()} FROM floor_requisition fr "
+            "WHERE fr.job_card_id = $1 ORDER BY fr.raised_at DESC, fr.requisition_id DESC",
+            job_card_id,
+        )
+        boxes: dict[int, list] = {}
+        ids = [r["requisition_id"] for r in rows]
+        if ids and await _has_table(conn, "floor_requisition_box"):
+            from app.modules.floor_requisition.services.box_service import BOX_COLS
+            for b in await conn.fetch(
+                    f"SELECT {BOX_COLS} FROM floor_requisition_box "
+                    "WHERE requisition_id = ANY($1::bigint[]) "
+                    "ORDER BY requisition_id, recorded_at, box_number NULLS LAST, box_code",
+                    ids):
+                boxes.setdefault(b["requisition_id"], []).append(b)
+        for r in rows:
+            req = row_out(r)
+            sent = [_box_row(b, req["material_sku_name"]) for b in boxes.get(r["requisition_id"], [])]
+            allocations.append({
+                **req,
+                "source": REQUISITION,
+                "boxes": sent,
+                "box_totals": {
+                    "boxes": len(sent),
+                    "net_weight": round(sum(b["net_weight"] or 0 for b in sent), 3),
+                    "gross_weight": round(sum(b["gross_weight"] or 0 for b in sent), 3),
+                },
+            })
+
+    indents = [
+        {"indent_type": r["indent_type"], "indent_id": r["indent_id"],
+         "material_sku_name": r["material_sku_name"], "uom": r["uom"],
+         "reqd_qty": _num_or_none(r["reqd_qty"]), "gross_qty": _num_or_none(r["gross_qty"]),
+         "issued_qty": _num_or_none(r["issued_qty"]), "status": r["status"]}
+        for r in await conn.fetch(_V2_INDENTS_SQL, job_card_id)
+    ]
+    return {"job_card_id": job_card_id, "job_card_number": jc["job_card_number"],
+            "allocations": allocations, "indents": indents}
+
+
+def _box_row(b, article: str) -> dict:
+    from app.modules.floor_requisition.services.box_service import box_out
+    return box_out(b, article)
 
 
 # ---------------------------------------------------------------------------

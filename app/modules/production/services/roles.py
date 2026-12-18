@@ -6,11 +6,14 @@ QC or floor-manager role isn't their first one (audit 2026-10-23).
 """
 from __future__ import annotations
 
+# The production head's own decisions (agreed 2026-12-17): the Production Head
+# sign-off that closes a job card, force unlock, and stopping a running card.
+# Being an admin is not enough for these: an admin who needs them takes the
+# role from Admin -> Users like anyone else.
+PRODUCTION_HEAD = "production_head"
 
-async def holds_role(conn, user, *roles: str) -> bool:
-    """Admins, and anyone holding one of `roles` among all their roles."""
-    if getattr(user, "is_admin", False):
-        return True
+
+async def _holds_any(conn, user, roles) -> bool:
     role_ids = [r for r in (getattr(user, "role_ids", None) or []) if r is not None]
     wanted = [r.strip().lower() for r in roles if r and r.strip()]
     if not role_ids or not wanted:
@@ -20,3 +23,20 @@ async def holds_role(conn, user, *roles: str) -> bool:
         "AND lower(trim(role_name)) = ANY($2::text[]))",
         role_ids, wanted,
     ))
+
+
+async def holds_role(conn, user, *roles: str) -> bool:
+    """Admins, and anyone holding one of `roles` among all their roles."""
+    if getattr(user, "is_admin", False):
+        return True
+    return await _holds_any(conn, user, roles)
+
+
+async def holds_role_strictly(conn, user, *roles: str) -> bool:
+    """Only people who hold one of `roles` among all their roles; being an admin
+    doesn't count."""
+    return await _holds_any(conn, user, roles)
+
+
+async def is_production_head(conn, user) -> bool:
+    return await holds_role_strictly(conn, user, PRODUCTION_HEAD)

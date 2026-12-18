@@ -261,10 +261,28 @@ def test_the_close_route_refuses_a_card_that_is_not_completed_with_words(monkeyp
     admin = SimpleNamespace(full_name="Admin A", phone=None, is_admin=True)
     with pytest.raises(HTTPException) as e:
         run(PR.close_job_card_v2(req, CARD, SimpleNamespace(add_task=None),
-                                 PR.CloseJobCardV2Request(allow_partial=True), user=admin))
+                                 PR.CloseJobCardV2Request(), user=admin))
     assert e.value.status_code == 409
     assert e.value.detail["error"] == "not_completed"
     assert e.value.detail["message"].startswith("Complete this job card before closing it")
+
+
+def test_the_close_route_refuses_the_admin_bypass_round_the_sign_off(monkeypatch):
+    """allow_partial used to let an admin close without the production
+    head's sign-off. It is refused now, before anything is read."""
+    from types import SimpleNamespace
+
+    async def must_not_run(conn, **kw):
+        raise AssertionError("close_job_card must not run when allow_partial is refused")
+    monkeypatch.setattr(jcv2, "close_job_card", must_not_run)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        db_pool=SimpleNamespace(acquire=lambda: _Ctx(None)))))
+    admin = SimpleNamespace(full_name="Admin A", phone=None, is_admin=True)
+    with pytest.raises(HTTPException) as e:
+        run(PR.close_job_card_v2(req, CARD, SimpleNamespace(add_task=None),
+                                 PR.CloseJobCardV2Request(allow_partial=True), user=admin))
+    assert e.value.status_code == 403
+    assert e.value.detail["error"] == "sign_off_required"
 
 
 def test_closed_and_cancelled_cards_are_still_terminal(sends):
@@ -427,7 +445,10 @@ def _day_end_conn(outputs):
         if jid not in outputs:
             return None
         return {"job_card_number": f"JC-{jid}", "fg_actual_kg": outputs[jid]}
-    return _Script(rows={"SELECT jc.job_card_number, o.fg_actual_kg FROM job_card jc": card})
+    # Not a v2 card (day end looks there first); the v1 tables exist.
+    return _Script(rows={"SELECT jc.job_card_number, o.fg_actual_kg FROM job_card jc": card,
+                         "SELECT job_card_id, job_card_number, plan_line_id, output_kind": None},
+                   vals={"SELECT to_regclass": True})
 
 
 def test_day_end_dispatch_of_a_card_with_no_output_is_refused_and_writes_nothing():

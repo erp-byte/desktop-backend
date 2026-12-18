@@ -495,7 +495,11 @@ Full job card with all sections: RM/PM indent, process steps, output, sign-offs,
 
 ---
 
-### Job Card Lifecycle
+### Job Card Lifecycle (v1, legacy)
+
+The `/job-cards` routes below are the first version. The web and Android
+screens use **`/job-cards-v2`** (next section); v1 tables are only read where
+they still exist.
 
 | Endpoint | Description |
 |----------|-------------|
@@ -520,6 +524,47 @@ Full job card with all sections: RM/PM indent, process steps, output, sign-offs,
 | `POST /job-cards/{id}/weight-checks` | Annexure B — 20-sample weight checks |
 | `POST /job-cards/{id}/loss-reconciliation` | Annexure D — loss by category |
 | `POST /job-cards/{id}/remarks` | Annexure E — deviations/actions |
+
+---
+
+### Job Card v2 (current) — `/job-cards-v2`
+
+Status flow: `locked` → `unlocked` → `assigned` → `material_received` →
+`in_progress` → `completed` → `closed` (or `cancelled`). Rules as of 2026-12-17:
+
+| Endpoint | What it does / who |
+|----------|--------------------|
+| `PUT /job-cards-v2/{id}/assign` | Team leader + members. Card moves to `assigned`. |
+| `POST /job-cards-v2/{id}/acknowledge-material` | The **MATERIAL RECEIVED** button: `unlocked`/`assigned` → `material_received`. Box scans / prints, receive-material, a received floor requisition and an SFG box scan-receive set it too. |
+| `PUT /job-cards-v2/{id}/start` | Only from `material_received`. From `unlocked`/`assigned` it answers **409 `material_not_received`**. |
+| `PATCH /job-cards-v2/{id}` | Edit header (customer, batch no., planned kg / units, team, floor, machine) while `locked`…`material_received`. |
+| `PUT /job-cards-v2/{id}/wip-checklist` | Create-WIP checklist: `{"ticked": {"<step job card id>": true\|false}}`. Saved on `job_card_v2.wip_checklist` with who/when; **503 `migration_150_missing`** before migration 150. Read back as `wip_checklist` on `GET /job-cards-v2/{id}`. |
+| `POST /job-cards-v2/{id}/qc-verification` | QC verdict: `{"passed": true\|false\|null, "findings": "…"}`. Saves the card's QC row (`qc` on the detail) and a remark. A PASS with no findings is saved too; an empty body is **400 `nothing_to_save`**. |
+| `POST /job-cards-v2/{id}/sign-off` `{"role": "production_head"}` | **Production head only** — the user must hold the `production_head` role; admins and floor managers don't count (403). |
+| `PUT /job-cards-v2/{id}/close` | Needs the production head's sign-off. `allow_partial` is refused with **403 `sign_off_required`** (no admin bypass any more). |
+| `PUT /job-cards-v2/{id}/force-unlock` `{"reason": "…"}` | **Production head only.** Recorded under the logged-in user; a sent `authority` is ignored. Anyone else raises a `force_unlock` amendment. |
+| `POST /job-cards-v2/{id}/stop` `{"reason": "…"}` | Stop process from `material_received` / `in_progress`. **Production head only**; anyone else raises a `stop_process` amendment. |
+| `GET /job-cards-v2/{id}/allocations` | What Stores has given the card: `allocations` = its floor requisitions (each with the boxes sent on it), `indents` = its RM / PM indent lines. |
+| `PATCH` / `DELETE /job-cards-v2/{id}/metal-detection/{detection_id}` (also `weight-checks/{check_id}`, `environment/{env_id}`, `loss-reconciliation/{recon_id}`, `remarks/{remark_id}`) | Manage Quality rows. `DELETE` takes an optional `{"reason": "…"}`. |
+
+What moves on its own now:
+
+- **Indent issued qty** follows box scans: each scan / un-scan recomputes
+  `issued_qty` on the matching RM/PM indent line (KGS/KG ×1, GMS ×1000) and its
+  status (`pending` / `partial` / `fulfilled`).
+- **Plan line status** is refreshed after START, close, cancel and stop (it
+  used to stay `planned`).
+- **SFG boxes**: `PRINTED` → `DISPATCHED` once the box's batch is closed;
+  `RECEIVED` → `CONSUMED` when the receiving
+  card completes or closes. `DISPATCHED` boxes stay editable and printable.
+
+#### Amendments (maker-checker) — `/amendments`
+
+| Endpoint | Description |
+|----------|-------------|
+| `POST /amendments` | Raise a request: `{"request_type", "job_card_id", "payload", "reason"}`. For `force_unlock` / `stop_process` the payload is `{"reason": "…"}` and `job_card_id` is required; a second request for the same card while one waits is **409 `already_requested`**. Makers: floor managers (admins too). |
+| `GET /amendments?job_card_id=…` | Requests for a card (the job card's **Amendments** tab). |
+| `POST /amendments/{id}/approve` · `/reject` · `/withdraw` | `force_unlock` / `stop_process` are approved or rejected **by the production head only** (admins don't count). Approving runs the unlock / stop there and then. |
 
 ---
 
@@ -636,13 +681,17 @@ Batches with loss > 2× average.
 
 ### `GET /day-end/summary?entity=cfpl&target_date=2026-04-01`
 
-Today's completed final-stage job cards with dispatch data.
+Final-stage v2 job cards completed on the IST day, with what each batch has
+already sent (v1 cards are added only where the v1 tables still exist).
 
 ---
 
 ### `PUT /day-end/dispatch`
 
-Bulk update dispatch quantities.
+Bulk dispatch. v2 cards dispatch through the Plan List's FG dispatch
+(`fg_dispatch_service.dispatch_fg`), whole packaging batches at a time, recorded
+in `fg_dispatch_log_v2`. Every card is checked before anything is written; one
+refusal and nothing is dispatched.
 
 ```json
 {
@@ -807,7 +856,7 @@ All planning actions happen in Claude Desktop via the **Candor Planner MCP** ser
 | **Alerts Panel** | `GET /alerts`, `PUT /alerts/{id}/read` |
 | **Order List** | `GET /orders`, `POST /orders/create-from-plan` |
 | **Job Card List** | `GET /job-cards`, `POST /job-cards/generate` |
-| **Job Card Detail** | `GET /job-cards/{id}` + all lifecycle + annexure endpoints |
+| **Job Card Detail** | `GET /job-cards-v2/{id}` + the v2 lifecycle, quality-row and `/amendments` endpoints |
 | **Team Dashboard** | `GET /job-cards/team-dashboard` |
 | **Floor Dashboard** | `GET /job-cards/floor-dashboard`, `GET /floor-inventory` |
 | **Inventory** | `GET /floor-inventory`, `GET /floor-inventory/summary`, `POST /floor-inventory/seed`, `POST /floor-inventory/move` |

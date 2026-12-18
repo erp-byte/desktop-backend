@@ -52,6 +52,17 @@ from app.modules.production.services import job_card_v2 as jcv2
 from app.modules.production.services import plan_v2
 from app.modules.production.services.refusals import ServiceRefusal
 
+
+@pytest.fixture(autouse=True)
+def _as_production_head(monkeypatch):
+    """Force unlock and stop are the production head's (2026-12-17; who may act
+    is tested in test_actor_from_login.py). These tests are about what follows."""
+    from app.modules.production.services import roles
+
+    async def _yes(conn, user):
+        return True
+    monkeypatch.setattr(roles, "is_production_head", _yes)
+
 try:
     import pglast
 except ImportError:  # pragma: no cover - exercised only on a box without pglast
