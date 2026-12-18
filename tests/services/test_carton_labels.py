@@ -750,3 +750,101 @@ def test_job_card_read_before_migration_144_says_so_instead_of_500(client_with):
     res = client_with(NoColumns(jc=_jc("Avenue Supermarts Limited (Jaipur)"))).get(f"{BASE}/job-card/34362692")
     assert res.status_code == 200
     assert res.json()["reason"] == "master_not_installed"
+
+
+# ── Apollo Healthco (migration 151) ──────────────────────────────────────────
+MIGRATION_151 = Path(__file__).parents[2] / "app" / "db" / "151_carton_label_apollo.sql"
+
+ARABIAN = {
+    "fg_sku_name": "Apollo Life Arabian Dates 500g",
+    "label_format": "apollo",
+    "name_on_label": "ARABIAN DATES 500g",
+    "pack_size_g": 500, "packets_per_carton": 24, "shelf_life_months": 9,
+}
+APOLLO_ROW = {**PUMPKIN, **ARABIAN, "label_id": 60, "customer_key": "apollo", "mrp": None,
+              "pack_size_g": Decimal("500.00"), "marketer_name": None, "marketer_address": None,
+              "marketer_fssai": None, "packer_name": None, "packer_address": None,
+              "packer_fssai": None, "storage_text": None}
+
+
+@pytest.mark.parametrize("name", ["APOLLO HEALTHCO LIMITED", "Apollo Healthco Ltd", "apollo pharmacy"])
+def test_customer_key_for_apollo_spellings(name):
+    assert svc.customer_key_for(name) == "apollo"
+
+
+@pytest.mark.parametrize("name", ["Apollonia Traders", "Avenue Supermarts Limited (Pune)", "DEL MONTE FOODS PRIVATE LIMITED"])
+def test_customer_key_for_near_misses_is_not_apollo(name):
+    assert svc.customer_key_for(name) != "apollo"
+
+
+def test_apollo_sql_pattern_uses_postgres_word_boundaries():
+    p = svc.CUSTOMERS["apollo"]["sql_pattern"]
+    assert r"\b" not in p and r"\y" in p
+
+
+def test_create_an_apollo_row_needs_no_mrp_or_ean(client_with):
+    conn = Conn(existing=None)
+    res = client_with(conn).post(f"{BASE}?customer_key=apollo", json=ARABIAN)
+    assert res.status_code == 201, res.text
+    (sql, args), = conn.sql_of("INSERT INTO carton_label_master")
+    cols = re.search(r"\(([^)]*)\) VALUES", sql).group(1).split(", ")
+    row = dict(zip(cols, args))
+    assert row["customer_key"] == "apollo" and row["label_format"] == "apollo"
+    assert row["name_on_label"] == "ARABIAN DATES 500g" and row["packets_per_carton"] == 24
+
+
+def test_the_apollo_name_is_one_line(client_with):
+    res = client_with(Conn()).post(f"{BASE}?customer_key=apollo",
+                                   json={**ARABIAN, "name_on_label": "ARABIAN DATES\n500g"})
+    assert res.status_code == 400
+    assert res.json()["error"] == "too_many_lines" and res.json()["details"]["field"] == "name_on_label"
+
+
+@pytest.mark.parametrize("customer, fmt", [("apollo", "delmonte"), ("apollo", "dmart_brand"),
+                                           ("dmart", "apollo"), ("delmonte", "apollo")])
+def test_apollo_and_the_others_keep_to_their_own_layouts(client_with, customer, fmt):
+    body = {**MEDJOUL, "label_format": fmt, "mrp": 100}
+    res = client_with(Conn()).post(f"{BASE}?customer_key={customer}", json=body)
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_format"
+
+
+def test_job_card_read_for_apollo(client_with):
+    conn = Conn(jc=_jc("APOLLO HEALTHCO LIMITED", article="Apollo Life Arabian Dates 500g"), label=APOLLO_ROW)
+    body = client_with(conn).get(f"{BASE}/job-card/91839840").json()
+    assert body["customer_key"] == "apollo" and body["customer_label"] == "Apollo Healthco"
+    assert body["label"]["name_on_label"] == "ARABIAN DATES 500g"
+    (_, args), = conn.sql_of("FROM carton_label_master")
+    assert args == ("apollo", "Apollo Life Arabian Dates 500g")
+
+
+def test_an_apollo_save_before_migration_151_says_so_instead_of_500(client_with):
+    import asyncpg
+
+    class Old(Conn):
+        async def fetchrow(self, sql, *args):
+            if sql.startswith("INSERT INTO carton_label_master"):
+                e = asyncpg.CheckViolationError("new row violates check constraint")
+                e.constraint_name = "ck_carton_label_customer"
+                raise e
+            return await super().fetchrow(sql, *args)
+
+    res = client_with(Old(existing=None)).post(f"{BASE}?customer_key=apollo", json=ARABIAN)
+    assert res.status_code == 503
+    assert res.json()["error"] == "master_not_installed" and "151" in res.json()["message"]
+
+
+def test_migration_151_widens_both_checks_and_seeds_the_arabian_dates():
+    sql = MIGRATION_151.read_text(encoding="utf-8")
+    assert "customer_key IN ('dmart', 'delmonte', 'apollo')" in sql
+    assert "label_format IN ('dmart_brand', 'imported', 'delmonte', 'apollo')" in sql
+    assert sql.count("DROP CONSTRAINT IF EXISTS") == 2
+    # 500 g x 24 packets, 9 months: the photo's 15/12/2026 prints 14/09/2027.
+    assert re.search(r"'Apollo Life Arabian Dates 500g', 'apollo', 'ARABIAN DATES 500g', 500,\s*24, NULL, 9", sql)
+    assert "WHERE NOT EXISTS" in sql
+
+
+@requires_pglast
+def test_migration_151_is_valid_postgres():
+    # BEGIN, DROP, ADD, DROP, ADD, INSERT, COMMIT
+    assert len(pglast.parse_sql(MIGRATION_151.read_text(encoding="utf-8"))) == 7

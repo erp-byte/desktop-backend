@@ -68,6 +68,16 @@ async def _master_installed():
                        "143_carton_label_master.sql and 144_carton_label_delmonte.sql "
                        "(both safe to re-run).",
         }) from None
+    except asyncpg.CheckViolationError as e:
+        # An Apollo row on a database without migration 151: its customer and
+        # layout CHECKs still name only DMart and Del Monte.
+        if getattr(e, "constraint_name", None) not in ("ck_carton_label_customer", "ck_carton_label_format"):
+            raise
+        raise HTTPException(503, detail={
+            "error": "master_not_installed",
+            "message": "This database's carton label master doesn't take Apollo stickers yet — "
+                       "run 151_carton_label_apollo.sql (safe to re-run).",
+        }) from None
 
 
 def _raise_if_error(result: dict) -> None:

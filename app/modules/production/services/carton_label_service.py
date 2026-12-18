@@ -1,4 +1,4 @@
-"""Carton label master (migrations 143, 144): per-(customer, article) data for
+"""Carton label master (migrations 143, 144, 151): per-(customer, article) data for
 the shipper-carton stickers printed from a job card's packaging (FG) card.
 
 The ERP knows the article, the customer and the packing date; it does not know
@@ -6,7 +6,7 @@ what the customer's carton sticker needs on top of that — the name as printed,
 MRP, packets per carton, shelf life, and for imported fruit the importer block
 and EAN-13. This table holds exactly that, one row per customer + article.
 
-Two customers have sticker formats, three layouts between them:
+Three customers have sticker formats, four layouts between them:
 
     DMart (Avenue Supermarts)
     dmart_brand  DMart's own brands (Healthy Choice, Premia): batch / packing
@@ -23,6 +23,12 @@ Two customers have sticker formats, three layouts between them:
                  QR, stacking and handling marks, veg mark. Every block is per
                  article (all editable), so one layout serves every Del Monte
                  article. No MRP line.
+
+    Apollo Healthco (migration 151)
+    apollo       The plain white sticker on Apollo's printed cartons (photo of
+                 18 Dec 2026, Arabian Dates 500 g): the name, BATCH NO, PKG.
+                 DATE, EXP. DATE and "NET QTY : 24 NOS* 500 = 12KG", veg mark.
+                 4 x 2 in. No MRP, no EAN; the name is one line.
 
 The service is HTTP-agnostic: functions return plain dicts, and a refusal is
 {"error": code, "message": ..., "details": ...} for the router to map.
@@ -59,9 +65,17 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
         "sql_pattern": r"\ydel\s*-?\s*monte\y",
         "formats": ("delmonte",),
     },
+    # "APOLLO HEALTHCO LIMITED" on SOs; its article "Apollo Life Arabian Dates
+    # 500g".
+    "apollo": {
+        "label": "Apollo Healthco",
+        "pattern": re.compile(r"\bapollo\b", re.I),
+        "sql_pattern": r"\yapollo\y",
+        "formats": ("apollo",),
+    },
 }
 
-LABEL_FORMATS = ("dmart_brand", "imported", "delmonte")
+LABEL_FORMATS = ("dmart_brand", "imported", "delmonte", "apollo")
 
 # A block's address, the title and the storage lines get two lines each on the
 # Del Monte sticker (fixed positions); more would print over the next block.
@@ -103,7 +117,7 @@ def _err(code: str, message: str, **details) -> dict:
 
 def customer_key_for(customer_name: Any) -> str | None:
     """'dmart' for any Avenue Supermarts / D-Mart spelling, 'delmonte' for Del
-    Monte, else None."""
+    Monte, 'apollo' for Apollo Healthco, else None."""
     name = normalise_key(customer_name)
     if not name:
         return None
@@ -254,6 +268,8 @@ def _check_row(r: dict, customer_key: str) -> dict | None:
                         ("importer_address", "The importer's address"), ("storage_text", "Storage")):
             if _lines(r.get(k)) > MAX_LINES:
                 return _err("too_many_lines", f"{what} fits on {MAX_LINES} lines of the sticker", field=k)
+    if r["label_format"] == "apollo" and _lines(r.get("name_on_label")) > 1:
+        return _err("too_many_lines", "The name fits on one line of the Apollo sticker", field="name_on_label")
     return None
 
 
