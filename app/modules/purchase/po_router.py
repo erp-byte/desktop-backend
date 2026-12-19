@@ -309,10 +309,9 @@ async def list_pos(
 
 async def _fetch_header(
     request: Request, transaction_no: str, include_deleted: bool, user: AuthUser,
-    own_site: bool = False,
 ) -> dict:
-    """The PO's header, 404 outside the user's entities -- and, with `own_site`,
-    when it is for a warehouse outside their access (po_site_scope)."""
+    """The PO's header, 404 outside the user's entities. Any warehouse's PO:
+    Material In works on every PO (po_site_scope)."""
     if not (1 <= len(transaction_no) <= 64):
         raise AuthError("validation_error", "transaction_no must be 1–64 chars", 400)
 
@@ -332,9 +331,6 @@ async def _fetch_header(
         raise AuthError("not_found", "Purchase order not found", 404)
     if allowed is not None and (row["entity"] or "").lower() not in allowed:
         # Don't leak existence across entities — same code as not-found.
-        raise AuthError("not_found", "Purchase order not found", 404)
-    if own_site and row_hidden(row, await hidden_sites_for(pool, user)):
-        # Another warehouse's PO — same code as not-found.
         raise AuthError("not_found", "Purchase order not found", 404)
     return po_query.header_row_to_listitem(row)
 
@@ -494,8 +490,8 @@ async def send_qc_intimation(
     Returns per-recipient send status; never hard-fails on WhatsApp errors so
     the caller can surface partial success.
     """
-    # Load PO header (404 if missing, another entity's or another warehouse's).
-    header = await _fetch_header(request, transaction_no, include_deleted=False, user=user, own_site=True)
+    # Load PO header (404 if missing or another entity's).
+    header = await _fetch_header(request, transaction_no, include_deleted=False, user=user)
 
     # Fetch selected lines.
     pool = request.app.state.db_pool

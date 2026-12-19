@@ -23,7 +23,7 @@ from app.modules.purchase.schemas import (
 )
 from app.modules.purchase.schemas.box import BoxOut
 from app.modules.purchase.services.ingest import ingest_po_book
-from app.modules.purchase.services.po_site_scope import hidden_sites_for, row_hidden
+from app.modules.purchase.services.po_site_scope import hidden_sites_for
 from app.modules.purchase.services import stock_take_sync
 from app.modules.purchase.services.receipt_match import (
     BOX_LOCK_SQL as _BOX_LOCK_SQL,
@@ -663,7 +663,7 @@ async def stores_box_batch(request: Request, body: BoxBatchRequest,
             raise HTTPException(503, detail="Sections can't be found by key: apply migration 131.")
 
     for r in body.reserve:
-        await _po_header_or_404(pool, user, r.transaction_no)
+        await _po_header_or_404(pool, r.transaction_no)
     reserved = [await _reserve_box_ids(pool, user, r.transaction_no, r.count) for r in body.reserve]
     if not (body.headers or body.boxes):
         return {"reserved": reserved, "boxes": []}
@@ -671,7 +671,7 @@ async def stores_box_batch(request: Request, body: BoxBatchRequest,
     can_edit = await _may_edit_material_in(pool, user)
     for h in body.headers:
         try:
-            await _po_header_or_404(pool, user, h.transaction_no)
+            await _po_header_or_404(pool, h.transaction_no)
         except HTTPException:
             continue                      # its boxes are rejected one by one below
         if can_edit:
@@ -692,7 +692,7 @@ async def stores_box_batch(request: Request, body: BoxBatchRequest,
         try:
             header = po_headers.get(b.transaction_no)
             if header is None:                  # read after `headers`: the warehouse just set
-                header = po_headers[b.transaction_no] = await _po_header_or_404(pool, user, b.transaction_no)
+                header = po_headers[b.transaction_no] = await _po_header_or_404(pool, b.transaction_no)
             results.append(await _batch_save_box(pool, user, header, b, can_edit, keys, weighed))
         except HTTPException as e:
             results.append({"box_id": b.box_id, "status": "rejected", "message": _rejection(e.detail)})
@@ -707,23 +707,9 @@ async def stores_box_batch(request: Request, body: BoxBatchRequest,
 
 
 async def _hidden_sites(pool, user) -> list[str]:
-    """Site keys whose POs `user` may not see (po_site_scope)."""
+    """Site keys of the warehouses outside `user`'s access, whose POs these lists
+    leave out (po_site_scope). The receiving endpoints open every PO."""
     return await hidden_sites_for(pool, user)
-
-
-async def _assert_site_visible(pool, user, transaction_no: str, header=None) -> None:
-    """404 for a PO for a warehouse outside the user's access (po_site_scope):
-    booked to one on its inward form, or addressed to one before that -- as for
-    a missing one. `header` is the po_header row when the caller already has it."""
-    hidden = await _hidden_sites(pool, user)
-    if not hidden:
-        return
-    if header is None:
-        header = await pool.fetchrow(
-            "SELECT warehouse, consignee_address FROM po_header WHERE transaction_no = $1",
-            transaction_no)
-    if header is not None and row_hidden(header, hidden):
-        raise HTTPException(404, detail="Transaction not found.")
 
 
 @router.get("/{transaction_no}", response_model=POHeaderOut)
@@ -742,7 +728,6 @@ async def get_po(
     )
     if not header:
         raise HTTPException(404, detail="Transaction not found.")
-    await _assert_site_visible(pool, user, transaction_no, header)
 
     details = await fetch_po_details(pool, [transaction_no], [header], include_boxes=include_boxes)
     return POHeaderOut(**details[0])
@@ -791,7 +776,6 @@ async def list_section_boxes(
 ):
     """Paginated boxes for ONE section — loaded lazily when a section is expanded."""
     pool = request.app.state.db_pool
-    await _assert_site_visible(pool, user, transaction_no)
     total = await pool.fetchval(
         "SELECT COUNT(*) FROM po_box "
         "WHERE transaction_no = $1 AND line_number = $2 AND section_number = $3",
@@ -825,7 +809,6 @@ async def list_section_boxes_for_print(
 ):
     """All boxes for a section, or a box_number range — for label printing (no pagination)."""
     pool = request.app.state.db_pool
-    await _assert_site_visible(pool, user, transaction_no)
     clauses = ["transaction_no = $1", "line_number = $2", "section_number = $3"]
     params: list = [transaction_no, line_number, section_number]
     if from_box is not None:
@@ -888,7 +871,6 @@ async def stores_receive(request: Request, transaction_no: str, body: StoresRece
     )
     if not existing:
         raise HTTPException(404, detail="Transaction not found.")
-    await _assert_site_visible(pool, user, transaction_no, existing)
 
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -1202,7 +1184,6 @@ async def stores_update_boxes(request: Request, transaction_no: str, body: Updat
     )
     if not existing:
         raise HTTPException(404, detail="Transaction not found.")
-    await _assert_site_visible(pool, user, transaction_no, existing)
 
     if not body.sections:
         raise HTTPException(400, detail="No sections provided.")
@@ -1535,7 +1516,6 @@ async def stores_add_boxes(request: Request, transaction_no: str, body: AddSecti
     )
     if not existing:
         raise HTTPException(404, detail="Transaction not found.")
-    await _assert_site_visible(pool, user, transaction_no, existing)
 
     if not body.sections:
         raise HTTPException(400, detail="No sections provided.")
@@ -1698,11 +1678,10 @@ class OneBoxDeleteResponse(BaseModel):
     deleted: bool = True
 
 
-async def _po_header_or_404(pool, user, transaction_no: str):
+async def _po_header_or_404(pool, transaction_no: str):
     header = await pool.fetchrow("SELECT * FROM po_header WHERE transaction_no = $1", transaction_no)
     if not header:
         raise HTTPException(404, detail="Transaction not found.")
-    await _assert_site_visible(pool, user, transaction_no, header)
     return header
 
 
@@ -1715,7 +1694,7 @@ async def stores_add_one_box(request: Request, transaction_no: str, body: OneBox
     first box saved from it). Nothing else on the PO is touched. A weighed box
     gets its inventory batch, as in POST /boxes."""
     pool = request.app.state.db_pool
-    header = await _po_header_or_404(pool, user, transaction_no)
+    header = await _po_header_or_404(pool, transaction_no)
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(_BOX_LOCK_SQL, transaction_no)
@@ -1795,7 +1774,7 @@ async def stores_update_one_box(request: Request, transaction_no: str, box_id: s
     box weighed for the first time gets its batch. Each change is logged in
     box_edit_logs."""
     pool = request.app.state.db_pool
-    header = await _po_header_or_404(pool, user, transaction_no)
+    header = await _po_header_or_404(pool, transaction_no)
     async with pool.acquire() as conn:
         async with conn.transaction():
             old = await conn.fetchrow(
@@ -1851,7 +1830,7 @@ async def stores_delete_one_box(request: Request, transaction_no: str, box_id: s
     stock batch is discarded (kept, at 0 kg, with an ADJUSTED event), and the
     deletion is logged in box_edit_logs, so its id is never given to another box."""
     pool = request.app.state.db_pool
-    await _po_header_or_404(pool, user, transaction_no)
+    await _po_header_or_404(pool, transaction_no)
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(_BOX_LOCK_SQL, transaction_no)

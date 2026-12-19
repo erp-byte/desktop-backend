@@ -15,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.middleware.request_context import AuthError
 from app.modules.purchase import po_router
 from app.modules.purchase.schemas.po_api import PoIntimationRequest
 
@@ -147,7 +146,7 @@ def test_a_po_with_nothing_received_has_blank_details():
     assert s["lines"][0]["received_gross_weight"] is None
 
 
-# ── Another warehouse's PO: open to look at, not to act on ──────────────────
+# ── Another warehouse's PO: open to look at and to act on (19 Dec 2026) ─────
 
 @pytest.fixture
 def a185_hidden(monkeypatch):
@@ -164,8 +163,17 @@ def test_another_warehouses_po_can_be_viewed(a185_hidden):
     assert header["consignee_site"] == "A185"
 
 
-def test_no_intimation_is_sent_for_another_warehouses_po(a185_hidden):
+def test_the_intimation_is_sent_for_another_warehouses_po(a185_hidden, monkeypatch):
+    sent = {}
+
+    async def record_arrivals(pool, **kw):
+        sent["arrival"] = (kw["transaction_no"], [l["sku_name"] for l in kw["lines"]])
+
+    async def send_intimation(pool, **kw):
+        sent["message"] = kw["article_names"]
+        return {"sent": 1}
+    monkeypatch.setattr(po_router.qc_intimation, "record_arrivals", record_arrivals)
+    monkeypatch.setattr(po_router.qc_intimation, "send_intimation", send_intimation)
     body = PoIntimationRequest(line_numbers=[1], vehicle_number="MH46BF3335", invoice_no="INV/9")
-    with pytest.raises(AuthError) as e:
-        _call(po_router.send_qc_intimation, "TR-3", body, user=W202_USER)
-    assert e.value.status_code == 404
+    assert _call(po_router.send_qc_intimation, "TR-3", body, user=W202_USER) == {"sent": 1}
+    assert sent == {"arrival": ("TR-3", ["Figs"]), "message": ["Figs"]}

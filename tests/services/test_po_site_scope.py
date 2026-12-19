@@ -1,12 +1,15 @@
-"""Material In site scope: a warehouse-locked receiving user doesn't act on POs
-for another warehouse -- booked to it on the inward form, or, before anything is
-booked, addressed to it; admins, the purchase team (purchase_manager role) and
-unlocked users see every PO; POs for no site stay visible."""
+"""Material In site scope: which warehouses are outside a locked receiving user's
+access -- a PO is another warehouse's when booked to it on the inward form, or,
+before anything is booked, addressed to it; admins, the purchase team
+(purchase_manager role) and unlocked users have none; POs for no site are
+everyone's. The PO lists other than Material In leave those POs out; the
+receiving endpoints open every PO (19 Dec 2026)."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 
+from app.modules.purchase import po_router
 from app.modules.purchase import router as legacy_router
 from app.modules.purchase.services import po_query, po_site_scope
 from app.modules.purchase.services.consignee_site import PO_SITE_KEY_SQL
@@ -133,29 +136,84 @@ class Pool:
         return Acq()
 
 
-def _assert_visible(address, user, warehouse=None):
-    asyncio.run(legacy_router._assert_site_visible(Pool(address, warehouse), user, "TR-1"))
+# ── Receiving: a locked user works on every warehouse's PO (19 Dec 2026) ─────
+# Material In lists the user's own warehouses' POs first, but any PO can be
+# opened, its boxes listed and printed, and its intimation sent.
+
+LOCKED = User(warehouses=["W202"])
 
 
-def test_receiving_endpoints_404_another_sites_po(can_create):
-    with pytest.raises(HTTPException) as e:
-        _assert_visible(A185, User(warehouses=["W202"]))
-    assert e.value.status_code == 404
+class Row(dict):
+    """A po_header row: the columns not given are NULL."""
+    def __missing__(self, key):
+        return None
 
 
-def test_receiving_endpoints_allow_own_and_unaddressed_pos(can_create):
-    _assert_visible(W202, User(warehouses=["W202"]))
-    _assert_visible(None, User(warehouses=["W202"]))
-    _assert_visible(A185, User(is_admin=True))
+class HeaderPool(Pool):
+    """One PO addressed to `address` (booked to `warehouse`): one article, no boxes."""
+    async def fetchrow(self, sql, *args):
+        return Row(transaction_no="TR-1", entity="cfpl", po_number="CF/PO/2026-27/00001",
+                   vendor_supplier_name="Safal", consignee_address=self.address,
+                   warehouse=self.warehouse)
+
+    async def fetchval(self, sql, *args):
+        if "FROM po_box" in sql:
+            return 0
+        return await super().fetchval(sql, *args)
+
+    async def fetch(self, sql, *args):
+        if "auth_role_permission" in sql:
+            return [{"allowed_entities": None}]
+        if "FROM po_line" in sql:
+            return [{"line_number": 1, "sku_name": "Cashew 400", "particulars": None}]
+        return []
 
 
-def test_receiving_endpoints_follow_the_booked_warehouse(can_create):
-    _assert_visible(A185, User(warehouses=["W202"]), warehouse="W202")
-    with pytest.raises(HTTPException):
-        _assert_visible(W202, User(warehouses=["W202"]), warehouse="A185")
+def _request(pool):
+    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=pool)))
 
 
-def test_receiving_endpoints_use_the_row_they_already_have(can_create):
-    header = {"warehouse": "A-185", "consignee_address": W202}
-    with pytest.raises(HTTPException):
-        asyncio.run(legacy_router._assert_site_visible(Pool(None), User(warehouses=["W202"]), "TR-1", header))
+ANOTHER_WAREHOUSE = pytest.mark.parametrize(
+    "address, warehouse", [(A185, None), (W202, "A-185")],
+    ids=["addressed to A185", "booked to A185"])
+
+
+@ANOTHER_WAREHOUSE
+def test_a_locked_user_opens_another_warehouses_po(can_create, monkeypatch, address, warehouse):
+    async def details(pool, txns, headers, include_boxes=True):
+        return [{"transaction_no": headers[0]["transaction_no"], "entity": headers[0]["entity"]}]
+    monkeypatch.setattr(legacy_router, "fetch_po_details", details)
+    po = asyncio.run(legacy_router.get_po(
+        _request(HeaderPool(address, warehouse)), "TR-1", include_boxes=False, user=LOCKED))
+    assert po.transaction_no == "TR-1"
+
+
+@ANOTHER_WAREHOUSE
+def test_a_locked_user_lists_and_prints_another_warehouses_boxes(can_create, address, warehouse):
+    request = _request(HeaderPool(address, warehouse))
+    page = asyncio.run(legacy_router.list_section_boxes(
+        request, "TR-1", line_number=1, section_number=1, page=1, page_size=200, user=LOCKED))
+    assert (page.total, page.boxes) == (0, [])
+    printed = asyncio.run(legacy_router.list_section_boxes_for_print(
+        request, "TR-1", line_number=1, section_number=1, from_box=None, to_box=None,
+        limit=20000, user=LOCKED))
+    assert (printed.total, printed.boxes) == (0, [])
+
+
+@ANOTHER_WAREHOUSE
+def test_a_locked_user_sends_another_warehouses_intimation(can_create, monkeypatch, address, warehouse):
+    sent = {}
+
+    async def record_arrivals(pool, **kw):
+        sent["arrival"] = kw["transaction_no"]
+
+    async def send_intimation(pool, **kw):
+        sent["message"] = (kw["po_number"], kw["article_names"])
+        return {"sent": 1}
+    monkeypatch.setattr(po_router.qc_intimation, "record_arrivals", record_arrivals)
+    monkeypatch.setattr(po_router.qc_intimation, "send_intimation", send_intimation)
+    body = SimpleNamespace(line_numbers=[1], vehicle_number="MH04AB1234", invoice_no="INV-1")
+    result = asyncio.run(po_router.send_qc_intimation(
+        _request(HeaderPool(address, warehouse)), "TR-1", body, user=LOCKED))
+    assert result == {"sent": 1}
+    assert sent == {"arrival": "TR-1", "message": ("CF/PO/2026-27/00001", ["Cashew 400"])}

@@ -1,12 +1,12 @@
-"""Material In site scope: a receiving-desk user acts only on the POs for their
-own warehouses.
+"""Material In site scope: a receiving-desk user's own warehouses' POs first.
 
 Applies to a user who is not an admin, has warehouses in their access
 (auth_user.allowed_warehouses), and does not hold the purchase_manager role.
-Such a user may look at a PO for a warehouse outside that access -- Material In
-lists it after their own (`all_sites`, 2026-12-02) and opens its articles and
-receipt summary -- but may not open its inward entry, receive into it or send
-its intimation, and the other PO lists leave it out. A PO's site is the
+Material In lists every warehouse's POs, the user's own first (`all_sites`,
+2026-12-02), and the user can open, receive into, print and send the
+intimation of any of them (19 Dec 2026: no more "View only" for another
+warehouse's PO). The other PO lists (PO Upload, purchase view / export /
+summary) still leave out another warehouse's POs. A PO's site is the
 Warehouse its inward is booked to, else the plant its consignee address names
 (consignee_site.po_site_key, 2026-12-03). A PO for no warehouse (nothing booked
 and no plant code at the start of its address, or booked to a cold store)
@@ -32,7 +32,7 @@ PURCHASE_TEAM_ROLE = "purchase_manager"
 
 
 async def hidden_sites_for(pool, user) -> list[str]:
-    """Site keys of the warehouses whose POs `user` may not act on; [] for none.
+    """Site keys of the warehouses outside `user`'s access; [] for none.
     Takes a connection only for the role check, when it is needed."""
     if user.is_admin or not user.allowed_warehouses:
         return []
