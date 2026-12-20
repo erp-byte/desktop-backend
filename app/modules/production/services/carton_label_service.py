@@ -1,4 +1,4 @@
-"""Carton label master (migrations 143, 144, 151, 152): per-(customer, article) data for
+"""Carton label master (migrations 143, 144, 151, 152, 155): per-(customer, article) data for
 the shipper-carton stickers printed from a job card's packaging (FG) card.
 
 The ERP knows the article, the customer and the packing date; it does not know
@@ -54,6 +54,13 @@ Three customers have sticker formats, four layouts between them:
                  Three finished artworks (Del Monte Royal Arabian Fard Dates
                  wholesale pack, EatRite Fard Dates, Noice): only net quantity,
                  batch and dates change (Noice also the product name).
+
+    ship_to / importer_text (migration 155)
+                 A delivery-address label (consignee, phone, company and
+                 address — no product on it) and an importer's all-text label
+                 for goods sold on in their import carton (name, ingredients,
+                 net weight, batch, production / expiry month, producer,
+                 importer block and FSSAI licence).
 
 Rows under the customer 'candor' are not tied to a customer: a job card whose
 customer has no row for its article prints the article's 'candor' row (own
@@ -152,7 +159,7 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
         "label": "Candor own label / bulk (any customer)",
         "pattern": None,
         "sql_pattern": None,
-        "formats": ("candor_own", "bulk", "compact"),
+        "formats": ("candor_own", "bulk", "compact", "importer_text", "ship_to"),
     },
 }
 
@@ -162,7 +169,8 @@ OWN_LABEL_KEY = "candor"
 LABEL_FORMATS = ("dmart_brand", "imported", "delmonte", "apollo",
                  "trent_mrp", "trent_loose", "copack", "candor_own", "bulk",
                  "compact", "more_munchin", "hoh_loose",
-                 "delmonte_wholesale", "eatrite", "noice")
+                 "delmonte_wholesale", "eatrite", "noice",
+                 "importer_text", "ship_to")
 
 # What a layout of migration 152 cannot print without: column -> what to call
 # it in a refusal. (The four older layouts keep their own rules in _check_row.)
@@ -185,6 +193,11 @@ FORMAT_NEEDS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     "delmonte_wholesale": ("The Del Monte wholesale pack label", ()),
     "eatrite": ("The EatRite label", ()),
     "noice": ("The Noice label", ()),
+    "importer_text": ("An importer's label", (("importer_name", "the importer's name"),
+                                              ("importer_address", "the importer's address"),
+                                              ("importer_fssai", "the importer's FSSAI licence no."))),
+    "ship_to": ("A ship-to label", (("marketer_name", "the company it ships to"),
+                                    ("marketer_address", "the delivery address"))),
 }
 
 # Code 128 set B, which the Handful of Health item code is printed in.

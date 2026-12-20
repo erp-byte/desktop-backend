@@ -857,6 +857,7 @@ def test_migration_151_is_valid_postgres():
 
 # ── The label files of 20 Dec 2026 (migration 152) ───────────────────────────
 MIGRATION_152 = Path(__file__).parents[2] / "app" / "db" / "152_carton_label_more_formats.sql"
+MIGRATION_155 = Path(__file__).parents[2] / "app" / "db" / "155_carton_label_ship_to_importer.sql"
 
 CANDOR_BLOCK = {
     "packer_caption": "PROCESSED & PACKED BY", "packer_name": "Candor Foods Private Limited",
@@ -1038,8 +1039,11 @@ def test_migration_152_seed_eans_are_valid():
 def test_migration_152_names_every_customer_and_layout_the_service_knows():
     sql = MIGRATION_152.read_text(encoding="utf-8")
     customers = re.search(r"CHECK \(customer_key IN \(([^)]*)\)", sql).group(1)
-    formats = re.search(r"CHECK \(label_format IN \(([^)]*)\)", sql).group(1)
     assert set(re.findall(r"'(\w+)'", customers)) == set(svc.CUSTOMERS)
+    # 155 widens the layout CHECK again; 152's is every layout but 155's two.
+    formats = re.search(r"CHECK \(label_format IN \(([^)]*)\)", sql).group(1)
+    assert set(re.findall(r"'(\w+)'", formats)) == set(svc.LABEL_FORMATS) - {"importer_text", "ship_to"}
+    formats = re.search(r"CHECK \(label_format IN \(([^)]*)\)", MIGRATION_155.read_text(encoding="utf-8")).group(1)
     assert set(re.findall(r"'(\w+)'", formats)) == set(svc.LABEL_FORMATS)
     for col in ("article_no", "ingredients", "packer_caption"):
         assert f"ADD COLUMN IF NOT EXISTS {col}" in sql
@@ -1048,3 +1052,77 @@ def test_migration_152_names_every_customer_and_layout_the_service_knows():
 @requires_pglast
 def test_migration_152_is_valid_postgres():
     pglast.parse_sql(MIGRATION_152.read_text(encoding="utf-8"))
+
+
+# ── The six labels 152 left for the screen (migration 154) ───────────────────
+MIGRATION_154 = Path(__file__).parents[2] / "app" / "db" / "154_carton_label_premia_bulk.sql"
+
+
+def test_migration_154_seeds_six_rows_in_layouts_their_customer_takes():
+    sql = MIGRATION_154.read_text(encoding="utf-8")
+    rows = re.findall(r"^\s+\('(\w+)',\s+'([^']+)',\s+'(\w+)',\s+'([^']+)',\s+(\d+)", sql, re.M)
+    assert len(rows) == 6 and len({(c, fg.lower()) for c, fg, *_ in rows}) == 6
+    for customer, _fg, fmt, _name, _pack in rows:
+        assert fmt in svc.CUSTOMERS[customer]["formats"]
+    assert sql.count("WHERE NOT EXISTS") == 1 and "ALTER TABLE" not in sql
+
+
+def test_migration_154_rows_pass_the_service_rules():
+    sql = MIGRATION_154.read_text(encoding="utf-8")
+    assert svc._check_row({"fg_sku_name": "Apricot Kernel", "name_on_label": "APRICOTS NUTS KERNEL",
+                           "label_format": "bulk", "pack_size_g": 50000, "packets_per_carton": 1,
+                           "shelf_life_months": 24, "packer_name": "Candor Foods Pvt.Ltd.",
+                           "packer_address": "Plot No.A-185", "packer_fssai": "11521998000014"}, "candor") is None
+    assert "'11521998000014'" in sql
+    assert svc._check_row({"fg_sku_name": "Premia Almond Salted 100 Gm", "name_on_label": "SALTED ALMOND 100 g",
+                           "label_format": "compact", "pack_size_g": 100, "packets_per_carton": 24,
+                           "shelf_life_months": 6}, "dmart") is None
+
+
+@requires_pglast
+def test_migration_154_is_valid_postgres():
+    pglast.parse_sql(MIGRATION_154.read_text(encoding="utf-8"))
+
+
+# ── Ship-to and importer labels (migration 155) ──────────────────────────────
+SHIP_TO = {"fg_sku_name": "Almond Bulk 30 Kg", "label_format": "ship_to", "name_on_label": "JINAL VIKAMSEY",
+           "pack_size_g": 30000, "packets_per_carton": 1, "shelf_life_months": 12, "article_no": "+919833414990",
+           "packer_caption": "Bigbasket.com", "marketer_name": "SUPERMARKET GROCERY SUPPLIES PVT LTD",
+           "marketer_address": "8TH FLOOR FAIRWAY BUSINESS\nBENGALURU,KARNATAKA 560071"}
+PECAN = {"fg_sku_name": "Pecan Nuts", "label_format": "importer_text", "name_on_label": "HABIT PECAN MAMMOTH HALVES DR",
+         "pack_size_g": 10000, "packets_per_carton": 1, "shelf_life_months": 18, "ingredients": "PECAN",
+         "country_of_origin": "USA", "marketer_name": "CHASE PECAN LP, TEXAS 76877.",
+         "importer_name": "FRUNUTS EXIM LLP", "importer_address": "F59 APMC MARKET NO.1", "importer_fssai": "10018022007196"}
+
+
+def test_a_ship_to_row_needs_the_company_and_address_but_no_licence(client_with):
+    ok = client_with(Conn(existing=None)).post(f"{BASE}?customer_key=candor", json=SHIP_TO)
+    assert ok.status_code == 201, ok.text
+    for missing in ("marketer_name", "marketer_address"):
+        res = client_with(Conn()).post(f"{BASE}?customer_key=candor", json={**SHIP_TO, missing: None})
+        assert res.status_code == 400 and res.json()["details"]["field"] == missing
+
+
+def test_an_importer_label_row_needs_the_importer_block(client_with):
+    ok = client_with(Conn(existing=None)).post(f"{BASE}?customer_key=candor", json=PECAN)
+    assert ok.status_code == 201, ok.text
+    for missing in ("importer_name", "importer_address", "importer_fssai"):
+        res = client_with(Conn()).post(f"{BASE}?customer_key=candor", json={**PECAN, missing: None})
+        assert res.status_code == 400 and res.json()["details"]["field"] == missing
+
+
+@pytest.mark.parametrize("customer", ["dmart", "trent", "copack"])
+def test_ship_to_and_importer_labels_are_own_label_layouts_only(client_with, customer):
+    res = client_with(Conn()).post(f"{BASE}?customer_key={customer}", json=SHIP_TO)
+    assert res.status_code == 400 and res.json()["error"] == "invalid_format"
+
+
+def test_migration_155_seeds_both_rows_under_the_own_label_key():
+    sql = MIGRATION_155.read_text(encoding="utf-8")
+    assert "'Pecan Nuts', 'importer_text'" in sql and "'Almond Bulk 30 Kg', 'ship_to'" in sql
+    assert "SELECT 'candor'" in sql and sql.count("WHERE NOT EXISTS") == 1
+
+
+@requires_pglast
+def test_migration_155_is_valid_postgres():
+    pglast.parse_sql(MIGRATION_155.read_text(encoding="utf-8"))

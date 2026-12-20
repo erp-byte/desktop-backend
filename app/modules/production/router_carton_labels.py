@@ -76,8 +76,8 @@ async def _master_installed():
         raise HTTPException(503, detail={
             "error": "master_not_installed",
             "message": "This database's carton label master doesn't take this customer's stickers yet — "
-                       "run 151_carton_label_apollo.sql and 152_carton_label_more_formats.sql "
-                       "(both safe to re-run).",
+                       "run 151_carton_label_apollo.sql, 152_carton_label_more_formats.sql and "
+                       "155_carton_label_ship_to_importer.sql (all safe to re-run).",
         }) from None
 
 
