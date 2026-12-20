@@ -1,4 +1,4 @@
-"""Carton label master (migrations 143, 144, 151): per-(customer, article) data for
+"""Carton label master (migrations 143, 144, 151, 152): per-(customer, article) data for
 the shipper-carton stickers printed from a job card's packaging (FG) card.
 
 The ERP knows the article, the customer and the packing date; it does not know
@@ -30,6 +30,35 @@ Three customers have sticker formats, four layouts between them:
                  DATE, EXP. DATE and "NET QTY : 24 NOS* 500 = 12KG", veg mark.
                  4 x 2 in. No MRP, no EAN; the name is one line.
 
+    The label files of 20 Dec 2026 (migration 152)
+    trent_mrp    Trent's carton label: NON-RETAIL CONTAINER, name, article no.,
+                 net quantity, "MRP ₹ <per packet x packets>", batch / dates,
+                 EAN-13, "PROCESSED & PACKED BY" and "MARKETED BY" blocks.
+    trent_loose  Trent's loose articles (Ez / Ex … Loose): the same frame
+                 without MRP and marketer, with origin and, where the article
+                 has them, ingredients. One packet prints the unit-pack label.
+    copack       Candor's carton label for a brand Candor packs (Natch, Alpino,
+                 Bajo): the imported layout with a "Marketed By" block in place
+                 of "Imported By".
+    candor_own   The same label for Candor's own goods: no marketer, no EAN,
+                 the complaints lines instead.
+    bulk         Bulk pack: name, batch / dates / net quantity, licence,
+                 complaints lines, Candor's address.
+    compact      4 x 2 in, four lines: name x packets, packing date, use by,
+                 batch.
+    more_munchin 4 x 2 in More Munch In sticker: five lines, FSSAI licence and
+                 the packed-by block.
+    hoh_loose    Handful of Health's loose label, with their item code as a
+                 Code 128 barcode.
+    delmonte_wholesale / eatrite / noice
+                 Three finished artworks (Del Monte Royal Arabian Fard Dates
+                 wholesale pack, EatRite Fard Dates, Noice): only net quantity,
+                 batch and dates change (Noice also the product name).
+
+Rows under the customer 'candor' are not tied to a customer: a job card whose
+customer has no row for its article prints the article's 'candor' row (own
+label, bulk).
+
 The service is HTTP-agnostic: functions return plain dicts, and a refusal is
 {"error": code, "message": ..., "details": ...} for the router to map.
 """
@@ -55,7 +84,7 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
         # Postgres regex \b is a BACKSPACE, so the Python pattern would never
         # match "D-Mart" there.
         "sql_pattern": r"avenue\s*super\s*marts?|\yd\s*-?\s*mart\y",
-        "formats": ("dmart_brand", "imported"),
+        "formats": ("dmart_brand", "imported", "compact"),
     },
     # "DEL MONTE FOODS PRIVATE LIMITED" on SOs; articles spell it "Del monte" /
     # "Delmonte".
@@ -63,7 +92,7 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
         "label": "Del Monte Foods",
         "pattern": re.compile(r"\bdel\s*-?\s*monte\b", re.I),
         "sql_pattern": r"\ydel\s*-?\s*monte\y",
-        "formats": ("delmonte",),
+        "formats": ("delmonte", "delmonte_wholesale"),
     },
     # "APOLLO HEALTHCO LIMITED" on SOs; its article "Apollo Life Arabian Dates
     # 500g".
@@ -73,9 +102,93 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
         "sql_pattern": r"\yapollo\y",
         "formats": ("apollo",),
     },
+    # "TRENT HYPERMARKET PRIVATE LIMITED" on SOs (Fabsta packs, Ez loose).
+    "trent": {
+        "label": "Trent Hypermarket",
+        "pattern": re.compile(r"\btrent\b", re.I),
+        "sql_pattern": r"\ytrent\y",
+        "formats": ("trent_mrp", "trent_loose"),
+    },
+    # Brands Candor packs for their marketer: "NATCH PRODUCTS AND SERVICES
+    # PRIVATE LIMITED", Alpino Health Foods, Bajo Foods.
+    "copack": {
+        "label": "Co-packed brands (Natch, Alpino, Bajo)",
+        "pattern": re.compile(r"\b(?:natch|alpino|bajo)\b", re.I),
+        "sql_pattern": r"\y(natch|alpino|bajo)\y",
+        "formats": ("copack",),
+    },
+    # "More Retail Private Limited (Bangalore)"; formerly Aditya Birla Retail.
+    "more": {
+        "label": "More Retail",
+        "pattern": re.compile(r"\bmore\s+retail\b|\baditya\s+birla\s+retail\b|\babrl\b", re.I),
+        "sql_pattern": r"\ymore\s+retail\y|\yaditya\s+birla\s+retail\y|\yabrl\y",
+        "formats": ("more_munchin", "compact"),
+    },
+    # "Handful of Health Private Limited (Maharashtra)".
+    "handful": {
+        "label": "Handful of Health",
+        "pattern": re.compile(r"\bhandful\s+of\s+health\b", re.I),
+        "sql_pattern": r"\yhandful\s+of\s+health\y",
+        "formats": ("hoh_loose",),
+    },
+    # "M/S MEDPLUS HEALTH SERVICES LIMITED" (EatRite).
+    "medplus": {
+        "label": "MedPlus (EatRite)",
+        "pattern": re.compile(r"\bmed\s*plus\b", re.I),
+        "sql_pattern": r"\ymed\s*plus\y",
+        "formats": ("eatrite",),
+    },
+    # "SCOOTSY LOGISTICS PRIVATE LIMITED, HYDERABAD" (Noice).
+    "scootsy": {
+        "label": "Scootsy (Noice)",
+        "pattern": re.compile(r"\bscootsy\b", re.I),
+        "sql_pattern": r"\yscootsy\y",
+        "formats": ("noice",),
+    },
+    # Not a customer on job cards (no pattern): Candor's own label and bulk
+    # packs, printed for whoever the card's customer is when that customer has
+    # no row of its own for the article.
+    "candor": {
+        "label": "Candor own label / bulk (any customer)",
+        "pattern": None,
+        "sql_pattern": None,
+        "formats": ("candor_own", "bulk", "compact"),
+    },
 }
 
-LABEL_FORMATS = ("dmart_brand", "imported", "delmonte", "apollo")
+# The customer whose rows any job card falls back to.
+OWN_LABEL_KEY = "candor"
+
+LABEL_FORMATS = ("dmart_brand", "imported", "delmonte", "apollo",
+                 "trent_mrp", "trent_loose", "copack", "candor_own", "bulk",
+                 "compact", "more_munchin", "hoh_loose",
+                 "delmonte_wholesale", "eatrite", "noice")
+
+# What a layout of migration 152 cannot print without: column -> what to call
+# it in a refusal. (The four older layouts keep their own rules in _check_row.)
+_PACKER = (("packer_name", "who packs it"), ("packer_address", "the packing unit's address"),
+           ("packer_fssai", "the packing unit's FSSAI licence no."))
+_MARKETER = (("marketer_name", "who it is marketed by"), ("marketer_address", "the marketer's address"),
+             ("marketer_fssai", "the marketer's FSSAI licence no."))
+_EAN = (("ean_code", "the EAN-13"),)
+FORMAT_NEEDS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
+    "trent_mrp": ("A Trent MRP label", (("article_no", "Trent's article no."), ("mrp", "the MRP per packet"),
+                                        *_EAN, *_PACKER, *_MARKETER)),
+    "trent_loose": ("A Trent loose label", (("article_no", "Trent's article no."), *_EAN, *_PACKER)),
+    "copack": ("A co-packed carton label", (*_EAN, *_PACKER, *_MARKETER)),
+    "candor_own": ("Candor's own carton label", _PACKER),
+    "bulk": ("A bulk pack label", _PACKER),
+    "more_munchin": ("A More Munch In sticker", _PACKER),
+    "hoh_loose": ("A Handful of Health loose label", (("article_no", "their item code (the barcode)"),
+                                                     *_PACKER, *_MARKETER)),
+    "compact": ("The four-line sticker", ()),
+    "delmonte_wholesale": ("The Del Monte wholesale pack label", ()),
+    "eatrite": ("The EatRite label", ()),
+    "noice": ("The Noice label", ()),
+}
+
+# Code 128 set B, which the Handful of Health item code is printed in.
+_CODE128_B = re.compile(r"[\x20-\x7e]{1,20}")
 
 # A block's address, the title and the storage lines get two lines each on the
 # Del Monte sticker (fixed positions); more would print over the next block.
@@ -88,6 +201,7 @@ _WRITABLE = (
     "importer_address", "importer_fssai", "country_of_origin", "ean_code",
     "marketer_name", "marketer_address", "marketer_fssai",
     "packer_name", "packer_address", "packer_fssai", "storage_text",
+    "article_no", "ingredients", "packer_caption",
     "is_active",
 )
 
@@ -96,6 +210,7 @@ _TEXT_COLS = (
     "name_on_label", "importer_name", "importer_fssai", "country_of_origin",
     "importer_address", "marketer_name", "marketer_address", "marketer_fssai",
     "packer_name", "packer_address", "packer_fssai", "storage_text",
+    "article_no", "ingredients", "packer_caption",
 )
 
 _COLUMNS = (
@@ -103,7 +218,8 @@ _COLUMNS = (
     "pack_size_g, packets_per_carton, mrp, shelf_life_months, importer_name, "
     "importer_address, importer_fssai, country_of_origin, ean_code, "
     "marketer_name, marketer_address, marketer_fssai, packer_name, packer_address, "
-    "packer_fssai, storage_text, is_active, created_at, updated_at, updated_by"
+    "packer_fssai, storage_text, article_no, ingredients, packer_caption, "
+    "is_active, created_at, updated_at, updated_by"
 )
 
 # The same fold bom_write_service uses (_NORM_FG_SQL), for reading names off
@@ -122,7 +238,7 @@ def customer_key_for(customer_name: Any) -> str | None:
     if not name:
         return None
     for key, c in CUSTOMERS.items():
-        if c["pattern"].search(name):
+        if c["pattern"] is not None and c["pattern"].search(name):
             return key
     return None
 
@@ -270,6 +386,16 @@ def _check_row(r: dict, customer_key: str) -> dict | None:
                 return _err("too_many_lines", f"{what} fits on {MAX_LINES} lines of the sticker", field=k)
     if r["label_format"] == "apollo" and _lines(r.get("name_on_label")) > 1:
         return _err("too_many_lines", "The name fits on one line of the Apollo sticker", field="name_on_label")
+    if r["label_format"] in FORMAT_NEEDS:
+        what, needs = FORMAT_NEEDS[r["label_format"]]
+        for k, name in needs:
+            if r.get(k) in (None, ""):
+                return _err("missing_field", f"{what} needs {name}", field=k)
+        if _lines(r.get("name_on_label")) > 1:
+            return _err("too_many_lines", "The name fits on one line of this sticker", field="name_on_label")
+        if r["label_format"] == "hoh_loose" and not _CODE128_B.fullmatch(str(r.get("article_no") or "")):
+            return _err("invalid_code", "The item code is 1 to 20 plain letters, digits or signs",
+                        field="article_no")
     return None
 
 
@@ -290,6 +416,8 @@ async def missing_articles(conn, customer_key: str) -> list[str]:
     days that have no ACTIVE master row — what to add next. Bulk / non-pack
     lines are left to the caller to skip; this is a prompt, not a rule."""
     pattern = CUSTOMERS[customer_key]["sql_pattern"]
+    if pattern is None:      # 'candor': rows for any customer, nothing to prompt
+        return []
     rows = await conn.fetch(
         f"""
         WITH seen AS (
@@ -310,6 +438,24 @@ async def missing_articles(conn, customer_key: str) -> list[str]:
          ORDER BY 1
         """, pattern, customer_key)
     return [normalise_key(r["name"]) for r in rows]
+
+
+async def _row_for(conn, customer_name: Any, fg_sku_name: Any) -> tuple[str | None, Any]:
+    """(customer key, active master row) for a job card's customer + article.
+
+    The customer's own row first; failing that the article's 'candor' row (own
+    label / bulk, whoever buys it). The key is the row's when one is found, else
+    the customer's (None when the customer has no sticker format)."""
+    key = customer_key_for(customer_name)
+    article = normalise_key(fg_sku_name)
+    for k in ([key] if key else []) + [OWN_LABEL_KEY]:
+        row = await conn.fetchrow(
+            f"SELECT {_COLUMNS} FROM carton_label_master "
+            "WHERE customer_key = $1 AND lower(fg_sku_name) = lower($2) AND is_active",
+            k, article)
+        if row is not None:
+            return k, row
+    return key, None
 
 
 async def label_for_job_card(conn, job_card_id: int) -> dict | None:
@@ -335,23 +481,20 @@ async def label_for_job_card(conn, job_card_id: int) -> dict | None:
         "label": None,
         "reason": None,
     }
-    if key is None:
-        out["reason"] = "no_format_for_customer"
-        return out
     try:
-        row = await conn.fetchrow(
-            f"SELECT {_COLUMNS} FROM carton_label_master "
-            "WHERE customer_key = $1 AND lower(fg_sku_name) = lower($2) AND is_active",
-            key, normalise_key(jc["fg_sku_name"]))
+        found_key, row = await _row_for(conn, jc["customer_name"], jc["fg_sku_name"])
     except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-        # Backend deployed before migration 143 (no table) or 144 (no Del Monte
-        # columns): say so on the card instead of a 500 the operator can do
-        # nothing with — for every customer, DMart included.
-        out["reason"] = "master_not_installed"
+        # Backend deployed before migration 143 (no table), 144 (no Del Monte
+        # columns) or 152 (no article no. / ingredients): say so on the card
+        # instead of a 500 the operator can do nothing with. A customer with no
+        # sticker format stays hidden, as before.
+        out["reason"] = "master_not_installed" if key else "no_format_for_customer"
         return out
     if row is None:
-        out["reason"] = "article_not_set_up"
+        out["reason"] = "article_not_set_up" if key else "no_format_for_customer"
     else:
+        out["customer_key"] = found_key
+        out["customer_label"] = CUSTOMERS[found_key]["label"]
         out["label"] = _serialise(row)
     return out
 
@@ -493,13 +636,9 @@ async def mint_cartons(conn, job_card_id: int, *, count: Any, packets: Any, batc
     if (jc["output_kind"] or "").upper() in ("SFG", "WIP"):
         return _err("not_packing_card",
                     "Carton stickers print on the packing card, not on a process card — its boxes are on Boxes printing.")
-    key = customer_key_for(jc["customer_name"])
-    if key is None:
+    key, row = await _row_for(conn, jc["customer_name"], jc["fg_sku_name"])
+    if row is None and key is None:
         return _err("no_format_for_customer", f"No carton sticker format for {jc['customer_name'] or 'this customer'}.")
-    row = await conn.fetchrow(
-        f"SELECT {_COLUMNS} FROM carton_label_master "
-        "WHERE customer_key = $1 AND lower(fg_sku_name) = lower($2) AND is_active",
-        key, normalise_key(jc["fg_sku_name"]))
     if row is None:
         return _err("article_not_set_up",
                     f"{jc['fg_sku_name']} has no carton sticker in Production → Carton Labels yet.")

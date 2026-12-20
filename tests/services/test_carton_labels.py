@@ -105,6 +105,10 @@ class Conn:
         if "SELECT label_id FROM carton_label_master" in sql:
             return self.existing
         if "FROM carton_label_master" in sql:
+            # The job-card lookup is by customer key: the customer's own row
+            # first, then the article's 'candor' row (migration 152).
+            if self.label is not None and args and args[0] != self.label.get("customer_key", args[0]):
+                return None
             return self.label
         return None
 
@@ -210,7 +214,8 @@ def test_job_card_read_for_another_customer_has_no_label_and_says_why(client_wit
     body = client_with(conn).get(f"{BASE}/job-card/91839840").json()
     assert body["customer_key"] is None and body["label"] is None
     assert body["reason"] == "no_format_for_customer"
-    assert conn.sql_of("FROM carton_label_master") == [], "no master lookup for a non-DMart card"
+    # The only lookup is for an own-label ('candor') row of the article.
+    assert [c[1][0] for c in conn.sql_of("FROM carton_label_master")] == ["candor"]
 
 
 def test_job_card_read_for_an_article_not_set_up(client_with):
@@ -848,3 +853,198 @@ def test_migration_151_widens_both_checks_and_seeds_the_arabian_dates():
 def test_migration_151_is_valid_postgres():
     # BEGIN, DROP, ADD, DROP, ADD, INSERT, COMMIT
     assert len(pglast.parse_sql(MIGRATION_151.read_text(encoding="utf-8"))) == 7
+
+
+# ── The label files of 20 Dec 2026 (migration 152) ───────────────────────────
+MIGRATION_152 = Path(__file__).parents[2] / "app" / "db" / "152_carton_label_more_formats.sql"
+
+CANDOR_BLOCK = {
+    "packer_caption": "PROCESSED & PACKED BY", "packer_name": "Candor Foods Private Limited",
+    "packer_address": "W-202A MIDC, TTC Industrial Area, Khairne, Navi Mumbai,\nThane, Maharashtra - 400710.",
+    "packer_fssai": "10016022005363",
+}
+TRENT_BLOCK = {
+    "marketer_name": "Trent Hypermarket Pvt. Ltd.",
+    "marketer_address": "26th Floor,Vios Tower, New Cuffe Parade,\nWadala, Mumbai, Maharashtra – 400 037.",
+    "marketer_fssai": "10017022006910",
+}
+FABSTA = {
+    "fg_sku_name": "FABSTA ALMOND RSTD SAL 100G", "label_format": "trent_mrp",
+    "name_on_label": "Almond Roasted Salted 100 g", "pack_size_g": 100, "packets_per_carton": 150,
+    "mrp": 155, "shelf_life_months": 4, "article_no": "1455546", "ean_code": "2050007700005",
+    "storage_text": "STORE IN A COOL & DRY PLACE.", **CANDOR_BLOCK, **TRENT_BLOCK,
+}
+EZ_LOOSE = {
+    "fg_sku_name": "Ez Kishmish Afghani Loose", "label_format": "trent_loose",
+    "name_on_label": "Ez Kishmish Afghani Loose", "pack_size_g": 1000, "packets_per_carton": 10,
+    "shelf_life_months": 6, "article_no": "1459053", "ean_code": "2050007707356",
+    "country_of_origin": "AFGHANISTAN", **CANDOR_BLOCK,
+}
+PISTA_ROW = {**PUMPKIN, "label_id": 70, "customer_key": "candor",
+             "fg_sku_name": "California Pista Inshell Roasted and Salted", "label_format": "candor_own",
+             "name_on_label": "ROASTED AND SALTED CALIFORNIA PISTA", "pack_size_g": Decimal("10000.00"),
+             "packets_per_carton": 1, "mrp": None, "shelf_life_months": 6}
+
+
+@pytest.mark.parametrize("name, key", [
+    ("TRENT HYPERMARKET PRIVATE LIMITED", "trent"),
+    ("NATCH PRODUCTS AND SERVICES PRIVATE LIMITED", "copack"),
+    ("Alpino Health Foods Pvt Ltd", "copack"), ("BAJO FOODS PRIVATE LIMITED", "copack"),
+    ("More Retail Private Limited (Bangalore)", "more"), ("Aditya Birla Retail Ltd", "more"),
+    ("Handful of Health Private Limited (Maharashtra)", "handful"),
+    ("M/S MEDPLUS HEALTH SERVICES LIMITED", "medplus"),
+    ("SCOOTSY LOGISTICS PRIVATE LIMITED, HYDERABAD", "scootsy"),
+])
+def test_customer_key_for_the_new_customers(name, key):
+    assert svc.customer_key_for(name) == key
+
+
+@pytest.mark.parametrize("name", [
+    "Candor Foods Pvt Ltd (Internal SO)", "Nature's Basket Limited (Howrah)", "Reliance Retail Limited",
+    "Trentino Foods", "Moreish Snacks Retail", "Blink Commerce Private Limited",
+])
+def test_no_customer_resolves_to_the_own_label_key_or_a_near_miss(name):
+    assert svc.customer_key_for(name) is None
+
+
+def test_every_sql_pattern_uses_postgres_word_boundaries():
+    for key, c in svc.CUSTOMERS.items():
+        if c["sql_pattern"] is None:
+            assert key == svc.OWN_LABEL_KEY and c["pattern"] is None
+            continue
+        assert r"\b" not in c["sql_pattern"] and r"\y" in c["sql_pattern"], key
+
+
+def test_every_layout_belongs_to_a_customer_and_the_reverse():
+    used = {f for c in svc.CUSTOMERS.values() for f in c["formats"]}
+    assert used == set(svc.LABEL_FORMATS)
+
+
+def test_create_a_trent_mrp_row_keeps_the_article_no_and_blocks(client_with):
+    conn = Conn(existing=None)
+    res = client_with(conn).post(f"{BASE}?customer_key=trent", json=FABSTA)
+    assert res.status_code == 201, res.text
+    (sql, args), = conn.sql_of("INSERT INTO carton_label_master")
+    row = dict(zip(re.search(r"\(([^)]*)\) VALUES", sql).group(1).split(", "), args))
+    assert row["customer_key"] == "trent" and row["label_format"] == "trent_mrp"
+    assert row["article_no"] == "1455546" and row["packer_caption"] == "PROCESSED & PACKED BY"
+    assert row["mrp"] == Decimal("155") and row["packets_per_carton"] == 150
+
+
+@pytest.mark.parametrize("missing", ["article_no", "mrp", "ean_code", "packer_name", "packer_fssai",
+                                     "marketer_name", "marketer_address"])
+def test_a_trent_mrp_row_needs_what_it_prints(client_with, missing):
+    res = client_with(Conn()).post(f"{BASE}?customer_key=trent", json={**FABSTA, missing: None})
+    assert res.status_code == 400
+    assert res.json()["error"] in ("missing_field", "mrp_required")
+    assert res.json()["details"]["field"] == missing
+
+
+def test_a_trent_loose_row_needs_no_mrp_or_marketer_and_keeps_ingredients(client_with):
+    conn = Conn(existing=None)
+    body = {**EZ_LOOSE, "ingredients": "Inshell Pistachio (98.0%) & Iodized Salt (2%)"}
+    res = client_with(conn).post(f"{BASE}?customer_key=trent", json=body)
+    assert res.status_code == 201, res.text
+    (sql, args), = conn.sql_of("INSERT INTO carton_label_master")
+    row = dict(zip(re.search(r"\(([^)]*)\) VALUES", sql).group(1).split(", "), args))
+    assert row["ingredients"] == "Inshell Pistachio (98.0%) & Iodized Salt (2%)"
+    assert row["pack_size_g"] == Decimal("1000")
+
+
+def test_the_handful_item_code_must_be_printable_as_code_128(client_with):
+    body = {"fg_sku_name": "Dates Maryam Loose", "label_format": "hoh_loose", "name_on_label": "Dates Maryam Loose",
+            "pack_size_g": 1000, "packets_per_carton": 1, "shelf_life_months": 6, **CANDOR_BLOCK,
+            "marketer_name": "Handful of Health pvt.ltd.", "marketer_address": "Plot No.A-101",
+            "marketer_fssai": "11522998000380"}
+    ok = client_with(Conn(existing=None)).post(f"{BASE}?customer_key=handful", json={**body, "article_no": "Y0257"})
+    assert ok.status_code == 201, ok.text
+    bad = client_with(Conn()).post(f"{BASE}?customer_key=handful", json={**body, "article_no": "Y₹257"})
+    assert bad.status_code == 400 and bad.json()["error"] == "invalid_code"
+
+
+@pytest.mark.parametrize("customer, fmt", [
+    ("trent", "copack"), ("copack", "trent_mrp"), ("more", "hoh_loose"), ("candor", "trent_loose"),
+    ("scootsy", "eatrite"), ("medplus", "noice"), ("dmart", "bulk"), ("apollo", "compact"),
+])
+def test_the_new_customers_keep_to_their_own_layouts(client_with, customer, fmt):
+    res = client_with(Conn()).post(f"{BASE}?customer_key={customer}", json={**FABSTA, "label_format": fmt})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_format"
+
+
+@pytest.mark.parametrize("customer", ["dmart", "more", "candor"])
+def test_the_four_line_sticker_needs_only_the_basics(client_with, customer):
+    body = {"fg_sku_name": "Smoked Almond 100g", "label_format": "compact", "name_on_label": "SMOKED ALMOND 100 g",
+            "pack_size_g": 100, "packets_per_carton": 24, "shelf_life_months": 6}
+    res = client_with(Conn(existing=None)).post(f"{BASE}?customer_key={customer}", json=body)
+    assert res.status_code == 201, res.text
+
+
+def test_a_card_of_any_customer_falls_back_to_the_own_label_row(client_with):
+    conn = Conn(jc=_jc("ALIGN RETAIL TRADES PVT LTD", article="California Pista Inshell Roasted and Salted"),
+                label=PISTA_ROW)
+    body = client_with(conn).get(f"{BASE}/job-card/91839840").json()
+    assert body["reason"] is None and body["customer_key"] == "candor"
+    assert body["label"]["label_format"] == "candor_own"
+    assert [c[1][0] for c in conn.sql_of("FROM carton_label_master")] == ["candor"]
+
+
+def test_a_customer_with_its_own_format_also_falls_back_to_the_own_label_row(client_with):
+    conn = Conn(jc=_jc("Avenue Supermarts Limited (Jaipur)", article="California Pista Inshell Roasted and Salted"),
+                label=PISTA_ROW)
+    body = client_with(conn).get(f"{BASE}/job-card/91839840").json()
+    assert body["customer_key"] == "candor" and body["label"]["label_id"] == 70
+    assert [c[1][0] for c in conn.sql_of("FROM carton_label_master")] == ["dmart", "candor"]
+
+
+def test_print_on_an_own_label_card_mints_the_cartons(client_with):
+    conn = CartonConn(jc=_jc("ALIGN RETAIL TRADES PVT LTD", article="California Pista Inshell Roasted and Salted"),
+                      label=PISTA_ROW)
+    res = client_with(conn).post(CARTONS, json={**PRINT_BODY, "packets": 1, "count": 2})
+    assert res.status_code == 201, res.text
+    assert len(conn.inserted) == 2
+    assert conn.inserted[0][8] == Decimal("10.000")      # 1 x 10 kg
+
+
+def test_the_own_label_list_has_no_articles_to_prompt_for(client_with):
+    conn = Conn(labels=[PISTA_ROW], missing=["Something"])
+    body = client_with(conn).get(f"{BASE}?customer_key=candor").json()
+    assert body["missing_articles"] == [] and conn.sql_of("WITH seen AS") == []
+
+
+def _seed_rows_152():
+    sql = MIGRATION_152.read_text(encoding="utf-8")
+    keys = set(svc.CUSTOMERS)
+    rows = []
+    for m in re.finditer(r"^\s+\('([^']+)',\s+'([^']+)'", sql, re.M):
+        rows.append(m.group(2) if m.group(1) in keys else m.group(1))
+    return sql, rows
+
+
+def test_migration_152_seeds_63_rows_with_no_article_twice_per_customer():
+    sql, rows = _seed_rows_152()
+    assert len(rows) == 63
+    assert len({r.lower() for r in rows}) == 63
+    assert sql.count("WHERE NOT EXISTS") == 4, "every seed insert is re-run safe"
+
+
+def test_migration_152_seed_eans_are_valid():
+    sql, _ = _seed_rows_152()
+    eans = re.findall(r"'(\d{13})'", sql)
+    assert len(eans) == 20 + 27 + 9
+    assert all(svc.ean13_valid(e) for e in eans)
+
+
+def test_migration_152_names_every_customer_and_layout_the_service_knows():
+    sql = MIGRATION_152.read_text(encoding="utf-8")
+    customers = re.search(r"CHECK \(customer_key IN \(([^)]*)\)", sql).group(1)
+    formats = re.search(r"CHECK \(label_format IN \(([^)]*)\)", sql).group(1)
+    assert set(re.findall(r"'(\w+)'", customers)) == set(svc.CUSTOMERS)
+    assert set(re.findall(r"'(\w+)'", formats)) == set(svc.LABEL_FORMATS)
+    for col in ("article_no", "ingredients", "packer_caption"):
+        assert f"ADD COLUMN IF NOT EXISTS {col}" in sql
+
+
+@requires_pglast
+def test_migration_152_is_valid_postgres():
+    pglast.parse_sql(MIGRATION_152.read_text(encoding="utf-8"))

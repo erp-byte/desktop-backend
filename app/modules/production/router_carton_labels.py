@@ -1,4 +1,4 @@
-"""Carton label master — /api/v1/production/carton-labels (migration 143).
+"""Carton label master — /api/v1/production/carton-labels (migrations 143, 144, 151, 152).
 
     GET   /carton-labels                     list + articles still to set up   carton_labels view
     POST  /carton-labels                     add an article                     carton_labels create
@@ -65,18 +65,19 @@ async def _master_installed():
         raise HTTPException(503, detail={
             "error": "master_not_installed",
             "message": "This database is missing carton label columns — run "
-                       "143_carton_label_master.sql and 144_carton_label_delmonte.sql "
-                       "(both safe to re-run).",
+                       "143_carton_label_master.sql, 144_carton_label_delmonte.sql and "
+                       "152_carton_label_more_formats.sql (all safe to re-run).",
         }) from None
     except asyncpg.CheckViolationError as e:
-        # An Apollo row on a database without migration 151: its customer and
-        # layout CHECKs still name only DMart and Del Monte.
+        # A row for a customer or layout this database's CHECKs do not name
+        # yet: Apollo needs migration 151, the label files of 20 Dec 2026 need 152.
         if getattr(e, "constraint_name", None) not in ("ck_carton_label_customer", "ck_carton_label_format"):
             raise
         raise HTTPException(503, detail={
             "error": "master_not_installed",
-            "message": "This database's carton label master doesn't take Apollo stickers yet — "
-                       "run 151_carton_label_apollo.sql (safe to re-run).",
+            "message": "This database's carton label master doesn't take this customer's stickers yet — "
+                       "run 151_carton_label_apollo.sql and 152_carton_label_more_formats.sql "
+                       "(both safe to re-run).",
         }) from None
 
 
@@ -106,6 +107,9 @@ class CartonLabelCreate(BaseModel):
     packer_address: Optional[str] = Field(None, max_length=500)
     packer_fssai: Optional[str] = Field(None, max_length=40)
     storage_text: Optional[str] = Field(None, max_length=300)
+    article_no: Optional[str] = Field(None, max_length=40)
+    ingredients: Optional[str] = Field(None, max_length=300)
+    packer_caption: Optional[str] = Field(None, max_length=80)
     is_active: bool = True
 
 
@@ -129,6 +133,9 @@ class CartonLabelPatch(BaseModel):
     packer_address: Optional[str] = Field(None, max_length=500)
     packer_fssai: Optional[str] = Field(None, max_length=40)
     storage_text: Optional[str] = Field(None, max_length=300)
+    article_no: Optional[str] = Field(None, max_length=40)
+    ingredients: Optional[str] = Field(None, max_length=300)
+    packer_caption: Optional[str] = Field(None, max_length=80)
     is_active: Optional[bool] = None
 
 
