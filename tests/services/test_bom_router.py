@@ -1347,6 +1347,30 @@ def test_create_rejects_a_tolerance_outside_the_fraction_range(client_with, tol)
     assert conn.sql_of("INSERT INTO") == []
 
 
+@pytest.mark.parametrize("tol", [0.00001, 0.00000001, 0.12345678, 0])
+def test_create_stores_a_tolerance_down_to_eight_decimals(client_with, tol):
+    """The column is NUMERIC(9,8) since migration 153. At (5,4) a tolerance of
+    0.00001 was accepted and stored as 0."""
+    conn = WriteConn()
+    res = client_with(conn).post(BASE, json=_payload(
+        allowed_balance_tolerance_pct=tol))
+    assert res.status_code == 201, res.text
+    sql, args = conn.sql_of("INSERT INTO bom_header")[0]
+    assert tol in args
+
+
+@pytest.mark.parametrize("tol", [0.000000001, 0.000000004])
+def test_create_rejects_a_tolerance_that_rounds_to_zero(client_with, tol):
+    """A positive tolerance below the column's eighth decimal would be stored
+    as 0, which means "exact balance only", not "very tight"."""
+    conn = WriteConn()
+    res = client_with(conn).post(BASE, json=_payload(
+        allowed_balance_tolerance_pct=tol))
+    assert res.status_code == 400, res.text
+    assert res.json()["error"] == "bad_tolerance"
+    assert conn.sql_of("INSERT INTO") == []
+
+
 def test_create_returns_409_when_the_unique_index_catches_a_race(client_with):
     """The probe is a check-then-insert with no lock. uq_bom_header_active_fg is
     what actually prevents the duplicate; without this the loser of a race got a

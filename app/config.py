@@ -14,6 +14,11 @@ _ENV_PATH = str(Path(__file__).resolve().parent.parent / ".env")
 
 class Settings(BaseSettings):
     APP_ENV: str = "dev"                        # dev | staging | prod — gates safety fallbacks
+    # Material types whose shortage in Stock Take stops a job card being created
+    # (production/services/material_check.shortage_refusal). Comma-separated: "rm",
+    # "rm,pm", or "" to switch the block off. PM is left out until its stock is
+    # loaded into Stock Take; add it then.
+    MATERIAL_GATE_TYPES: str = "rm"
 
     DATABASE_URL: str
     ANTHROPIC_API_KEY: str = ""

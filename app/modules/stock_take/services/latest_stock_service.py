@@ -858,7 +858,7 @@ async def fetch_item_totals(conn: asyncpg.Connection) -> Optional[list[dict[str,
     try:
         rows = await conn.fetch(
             q["ctes"] + """
-            SELECT item_name, item_type, total_weight
+            SELECT item_name, item_type, total_weight, total_quantity
               FROM merged
              WHERE k_stock = 'Fresh Stock'
              ORDER BY item_name
@@ -869,7 +869,10 @@ async def fetch_item_totals(conn: asyncpg.Connection) -> Optional[list[dict[str,
         log.warning("stock_take: %s unavailable — no item totals (%s: %s)",
                     ENTRIES_TABLE, type(exc).__name__, exc)
         return None
-    return [{"name": r["item_name"], "type": r["item_type"], "kg": float(r["total_weight"] or 0)}
+    # "qty" is the counted quantity (pieces for packing material); the SO Demand
+    # page reads only name / type / kg.
+    return [{"name": r["item_name"], "type": r["item_type"], "kg": float(r["total_weight"] or 0),
+             "qty": float(r["total_quantity"] or 0)}
             for r in rows]
 
 

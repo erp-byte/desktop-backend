@@ -807,7 +807,7 @@ def _stored_first_floor(member: dict, fallback: str) -> str:
     return stored or fallback
 
 
-async def validate_process_merge(conn, plan_ids: list[int]) -> dict:
+async def validate_process_merge(conn, plan_ids: list[int], by: str = "rm") -> dict:
     """Group the selected plans' UNCARDED lines into cross-product process-merge
     clusters. Two lines can share a merged process run iff they match on
     (factory, entity, stage-1 floor, RM-article set). The RM set is the DISTINCT
@@ -821,7 +821,15 @@ async def validate_process_merge(conn, plan_ids: list[int]) -> dict:
     ineligible with a reason so the UI can explain why nothing merged. Each group
     carries suggested_sfg, the shared SFG the wizard starts from
     (_stamp_suggested_sfg).
+
+    by="process" clusters on (factory, entity, stage-1 floor, FIRST PROCESS NAME)
+    instead of a shared RM article: products that start with the same process on
+    the same floor can share one process card even when their raw materials
+    differ (twelve kinds of dates all "Sorting" on one floor). The group key then
+    carries "process"; rm_articles holds whatever RM the members do share, often
+    nothing. create_merged_process_run accepts such a group on the same rule.
     """
+    by = "process" if str(by or "").strip().lower() == "process" else "rm"
     ids = [int(p) for p in (plan_ids or []) if p is not None]
     if not ids:
         return {"groups": [], "ineligible": []}
@@ -840,6 +848,11 @@ async def validate_process_merge(conn, plan_ids: list[int]) -> dict:
                  WHERE s.plan_line_id = l.plan_line_id
                  ORDER BY s.step_order
                  LIMIT 1)                AS floor1,
+               (SELECT btrim(s.process_name)
+                  FROM production_plan_step_v2 s
+                 WHERE s.plan_line_id = l.plan_line_id
+                 ORDER BY s.step_order
+                 LIMIT 1)                AS process1,
                -- Fingerprint = sorted DISTINCT RM article names for the line's
                -- BOM. Equal fingerprints => "same BOM RM articles" across
                -- different bom_ids / different FGs.
@@ -886,7 +899,7 @@ async def validate_process_merge(conn, plan_ids: list[int]) -> dict:
             })
 
     ineligible: list[dict] = []
-    eligible: list[tuple] = []   # (base, factory, entity, floor1, rm_set)
+    eligible: list[tuple] = []   # (base, factory, entity, floor1, rm_set, process1)
     for r in rows:
         base = {
             "plan_id": r["plan_id"],
@@ -920,8 +933,48 @@ async def validate_process_merge(conn, plan_ids: list[int]) -> dict:
         if not r["floor1"]:
             ineligible.append({**base, "reason": "Line has no process step / floor"})
             continue
+        if by == "process" and not (r.get("process1") or "").strip():
+            ineligible.append({**base, "reason": "First step has no process"})
+            continue
+        if by == "process" and (r.get("process1") or "").strip().lower() in ("packaging", "packing"):
+            # A merged run is one shared process card feeding each product's own
+            # packaging card; a line that is packaging only has nothing to share.
+            ineligible.append({**base, "reason": "Its only process is packaging, which stays per product"})
+            continue
         rm_set = [a for a in r["rm_fingerprint"].split(" | ") if a]
-        eligible.append((base, r["factory"], r["entity"], r["floor1"], rm_set))
+        eligible.append((base, r["factory"], r["entity"], r["floor1"], rm_set,
+                         (r.get("process1") or "").strip()))
+
+    if by == "process":
+        # Same first process + factory + entity + stage-1 floor. One bucket per
+        # key, so a line is in at most one group.
+        by_proc: dict[tuple, list] = {}
+        for base, factory, entity, floor1, rm_set, process1 in eligible:
+            by_proc.setdefault((factory, entity, floor1, process1.lower()), []).append(
+                (base, rm_set, process1))
+        proc_groups: list[dict] = []
+        for (factory, entity, floor1, _), items in by_proc.items():
+            if len(items) < 2:
+                continue
+            members = [b for b, _, _ in items]
+            shared = set.intersection(*[set(rs) for _, rs, _ in items])
+            proc_groups.append({
+                "key": {"factory": factory, "entity": entity,
+                        "floor": _stored_first_floor(members[0], floor1),
+                        "process": items[0][2],
+                        "rm_articles": sorted(shared)},
+                "members": members,
+                "total_qty_kg": sum(m["planned_qty_kg"] or 0.0 for m in members),
+                "total_qty_units": sum(m["planned_qty_units"] or 0.0 for m in members),
+                "mergeable": True,
+            })
+        grouped = {m["plan_line_id"] for g in proc_groups for m in g["members"]}
+        for base, *_ in eligible:
+            if base["plan_line_id"] not in grouped:
+                ineligible.append({**base, "reason": "No other selected product has the same "
+                                                     "first process on the same factory + floor"})
+        await _stamp_suggested_sfg(conn, proc_groups)
+        return {"groups": proc_groups, "ineligible": ineligible}
 
     # Cluster by (factory, entity, stage-1 floor, ONE shared RM article). A line
     # is bucketed under EVERY RM it carries, so any two lines that share >=1 RM
@@ -929,7 +982,7 @@ async def validate_process_merge(conn, plan_ids: list[int]) -> dict:
     # enough" rule. Buckets with an identical member set are then folded into one
     # group, unioning their shared-RM labels (that is the old exact-set case).
     by_rm: dict[tuple, list] = {}
-    for base, factory, entity, floor1, rm_set in eligible:
+    for base, factory, entity, floor1, rm_set, _process1 in eligible:
         for rm in rm_set:
             by_rm.setdefault((factory, entity, floor1, rm), []).append(base)
 

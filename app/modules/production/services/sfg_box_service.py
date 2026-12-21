@@ -121,7 +121,7 @@ async def create_wip_boxes(
     jc = await conn.fetchrow(
         """
         SELECT job_card_id, job_card_number, fg_sku_name, output_kind, output_code,
-               entity, floor, stage, status
+               entity, floor, stage, status, process_group_id
           FROM job_card_v2
          WHERE job_card_id = $1 AND deleted_at IS NULL
         """,
@@ -142,7 +142,16 @@ async def create_wip_boxes(
                        "(not started yet, or cancelled).",
         }
     sfg_code = jc["output_code"]
-    if not sfg_code:
+    # A merged process card of a SEPARATE-SFG process (services/process_rules)
+    # has no single output: each product on it keeps its own SFG. A box then
+    # belongs to ONE of those products, named by the box's for_job_card_id (that
+    # product's packaging card), and carries that product's SFG code and name.
+    outputs: dict[int, dict] = {}
+    if not sfg_code and jc.get("process_group_id") is not None:
+        from app.modules.production.services.process_rules import separate_outputs
+        outputs = {o["job_card_id"]: o for o in await separate_outputs(conn, job_card_id)
+                   if o["sfg_code"]}
+    if not sfg_code and not outputs:
         return {
             "error": "no_sfg_code",
             "message": "This stage has no output SFG#### yet (approve the plan / load "
@@ -151,7 +160,24 @@ async def create_wip_boxes(
 
     # Validate per-box weights + optional batch code / unit count / batch link.
     clean: list[tuple[float, float | None, str | None, int | None, int | None]] = []
+    # Per box, the (sfg_code, article) it carries: the card's own, or — on a
+    # separate-SFG merged card — the product it was boxed for.
+    box_item: list[tuple[str, str | None]] = []
     for i, b in enumerate(boxes or [], 1):
+        if outputs:
+            try:
+                target = int(b.get("for_job_card_id"))
+            except (TypeError, ValueError):
+                target = None
+            out = outputs.get(target) if target is not None else None
+            if out is None:
+                names = ", ".join(str(o["fg_sku_name"]) for o in outputs.values())
+                return {"error": "article_required",
+                        "message": (f"Box {i}: choose which article this box is for. This job card "
+                                    f"makes a separate output for each of: {names}.")}
+            box_item.append((out["sfg_code"], out["fg_sku_name"]))
+        else:
+            box_item.append((sfg_code, jc["fg_sku_name"]))
         try:
             nw = round(float(b.get("net_weight")), 3)
         except (TypeError, ValueError):
@@ -287,7 +313,8 @@ async def create_wip_boxes(
         # re-rolled INSIDE the retry so a same-ms cross-JC PK collision on
         # "<base>-1" resolves with a fresh base; the per-JC counter stays fixed.
         async def _insert(_nw=nw, _gw=gw, _parent=parent_box_id, _counter=counter,
-                          _bc=batch_code, _u=units, _bid=batch_id):
+                          _bc=batch_code, _u=units, _bid=batch_id,
+                          _code=box_item[n - 1][0], _article=box_item[n - 1][1]):
             box_id = f"{new_short_time_id()}-{_counter}"
             return await conn.fetchrow(
                 """
@@ -302,10 +329,10 @@ async def create_wip_boxes(
                           job_card_number, entity, floor, stage_bucket, status,
                           parent_box_id, source_inventory_batch_id
                 """,
-                box_id, job_card_id, jc["job_card_number"], sfg_code,
+                box_id, job_card_id, jc["job_card_number"], _code,
                 jc["entity"], jc["floor"], stage_bucket, _nw, _gw,
                 _bc, _u, _BOX_PENDING_STATUS, source_inventory_batch_id, _parent,
-                jc["fg_sku_name"], _bid,
+                _article, _bid,
             )
 
         row = await insert_with_pk_retry(conn, _insert, max_retries=5)
@@ -318,7 +345,8 @@ async def create_wip_boxes(
 
     logger.info(
         "SFG boxes: JC %s split into %d box(es), Σ=%.3f kg (%s)",
-        job_card_id, len(clean), total_net, sfg_code,
+        job_card_id, len(clean), total_net,
+        sfg_code or ", ".join(sorted({c for c, _ in box_item})),
     )
     return {
         "job_card_id": job_card_id,

@@ -47,7 +47,10 @@ def _perm(action: str):
 
 
 class RaiseBody(BaseModel):
-    job_card_id: int
+    # One of the two: the job card the request is for, or — before a job card
+    # exists — the process order line (production_plan_line_v2.plan_line_id).
+    job_card_id: Optional[int] = None
+    plan_line_id: Optional[int] = None
     material_sku_name: str = Field(..., min_length=1, max_length=500)
     # A number or its text; the unit rules are applied by the service.
     requested_qty: Union[float, str]
@@ -94,6 +97,7 @@ async def list_floor_requisitions(
     warehouse: Optional[str] = Query(None, description="W-202 and W202 both work"),
     floor_name: Optional[str] = Query(None, alias="floorName"),
     job_card_id: Optional[int] = Query(None),
+    plan_id: Optional[list[int]] = Query(None, description="Process order id; repeat for each"),
     search: Optional[str] = Query(None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=svc.MAX_PAGE_SIZE),
@@ -103,7 +107,7 @@ async def list_floor_requisitions(
     async with pool.acquire() as conn:
         return await svc.list_requisitions(
             conn, user, status=status, warehouse=warehouse, floor=floor_name,
-            job_card_id=job_card_id, search=search, page=page, page_size=page_size)
+            job_card_id=job_card_id, plan_ids=plan_id, search=search, page=page, page_size=page_size)
 
 
 @router.get("/availability")
@@ -126,13 +130,24 @@ async def raise_floor_requisition(
     user: AuthUser = Depends(_perm("create")),
 ) -> dict[str, Any]:
     pool = request.app.state.db_pool
+    if (body.job_card_id is None) == (body.plan_line_id is None):
+        raise HTTPException(400, detail={
+            "error": "target_required",
+            "message": "Give the job card, or the process order line, the material is for (one of the two).",
+            "details": {}})
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
-                row = await svc.raise_requisition(
-                    conn, user, job_card_id=body.job_card_id,
-                    material_sku_name=body.material_sku_name,
-                    requested_qty=body.requested_qty, note=body.note)
+                if body.job_card_id is not None:
+                    row = await svc.raise_requisition(
+                        conn, user, job_card_id=body.job_card_id,
+                        material_sku_name=body.material_sku_name,
+                        requested_qty=body.requested_qty, note=body.note)
+                else:
+                    row = await svc.raise_for_plan_line(
+                        conn, user, plan_line_id=body.plan_line_id,
+                        material_sku_name=body.material_sku_name,
+                        requested_qty=body.requested_qty, note=body.note)
     except svc.RequisitionError as exc:
         raise _http(exc) from None
     # Committed: tell store. Scheduled only here, after the transaction block, so a

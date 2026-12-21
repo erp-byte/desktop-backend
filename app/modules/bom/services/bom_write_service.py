@@ -81,12 +81,19 @@ from app.core.helpers import normalise_key
 QTY_DECIMALS = 6
 MIN_QTY_PER_UNIT = 0.000001
 
-# NUMERIC(5,4) on bom_header.allowed_balance_tolerance_pct, so >= 10 overflows
-# the column outright. It is also read as a FRACTION, not a percent, despite the
-# name: jc_accounting_v2 does `abs(diff) / total_input <= tolerance_pct`. A
-# value of 2 (meaning "2%") therefore passes any imbalance up to 200% and
-# silently disables the R9 unbalanced-close gate for that BOM forever.
+# NUMERIC(9,8) on bom_header.allowed_balance_tolerance_pct (migration 153; it
+# was (5,4)), so >= 10 overflows the column outright. It is also read as a
+# FRACTION, not a percent, despite the name: jc_accounting_v2 does
+# `abs(diff) / total_input <= tolerance_pct`. A value of 2 (meaning "2%")
+# therefore passes any imbalance up to 200% and silently disables the R9
+# unbalanced-close gate for that BOM forever.
 MAX_TOLERANCE = 1.0
+
+# Eight decimals: the smallest non-zero tolerance is 0.00000001. Anything
+# smaller rounds to 0 on insert, and 0 does not mean "very tight", it means
+# only an exact balance closes. At (5,4) that is what happened to 0.00001.
+TOL_DECIMALS = 8
+MIN_TOLERANCE = 0.00000001
 
 # NUMERIC(5,3): bom_line.loss_pct / offgrade_max_pct, bom_process_route.loss_pct
 # and bom_header.gst_rate. 99.999 is the largest value those columns hold; 100
@@ -356,6 +363,15 @@ def _validate_tolerance(payload: dict, *, partial: bool) -> dict | None:
                     f"abs(diff)/total_input <= this value, so {tol} would "
                     f"disable the unbalanced-close gate.",
                     allowed_balance_tolerance_pct=tol)
+    # 0 itself is allowed (an explicit "exact balance only"). A positive value
+    # that the column would round to 0 is not: the author asked for a tolerance
+    # and would get none, with nothing on screen to say so.
+    if tol_f > 0 and round(tol_f, TOL_DECIMALS) < MIN_TOLERANCE:
+        return _err("bad_tolerance",
+                    f"allowed_balance_tolerance_pct {tol} rounds to 0 at the "
+                    f"column's {TOL_DECIMALS} decimals. Use at least "
+                    f"{MIN_TOLERANCE:.8f}, or 0 for an exact balance.",
+                    allowed_balance_tolerance_pct=tol, minimum=MIN_TOLERANCE)
     return None
 
 

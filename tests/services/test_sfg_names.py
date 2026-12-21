@@ -195,10 +195,10 @@ def indents(monkeypatch):
     return calls
 
 
-async def _run(conn, per_member, sfg=None):
+async def _run(conn, per_member, sfg=None, process="Roasting"):
     return await jcv2.create_merged_process_run(
         conn, plan_line_ids=[1, 2],
-        wip_steps=[{"process": "Roasting", "floor": "Roasting Area", "sfg_output": sfg}],
+        wip_steps=[{"process": process, "floor": "Roasting Area", "sfg_output": sfg}],
         per_member=per_member)
 
 
@@ -232,10 +232,13 @@ async def test_pieces_the_wizard_sends_are_kept(indents):
 
 @pytest.mark.asyncio
 async def test_a_blank_shared_sfg_uses_the_first_products_routed_code(indents):
+    # A shared SFG is made only by a process that turns its inputs into one
+    # output (services/process_rules) - Blending here.
     conn = _RunConn([_member(1, kg=100, units=400), _member(2, kg=50, units=200)], routed="SFG0042")
     out = await _run(conn, [{"plan_line_id": 1, "pkg_floor": "Packing Area"},
-                            {"plan_line_id": 2, "pkg_floor": "Packing Area"}], sfg="  ")
+                            {"plan_line_id": 2, "pkg_floor": "Packing Area"}], sfg="  ", process="Blending")
     gid = out["process_group_id"]
+    assert out["sfg_mode"] == "common"
     assert out["shared_sfg_code"] == "SFG0042"
     assert conn.cards[f"MPG-{gid}-P1"]["output_code"] == "SFG0042"
     assert conn.cards[f"MPG-{gid}-P1"]["output_kind"] == "SFG"
@@ -246,8 +249,25 @@ async def test_a_blank_shared_sfg_uses_the_first_products_routed_code(indents):
 async def test_a_typed_shared_sfg_is_used_as_typed(indents):
     conn = _RunConn([_member(1, kg=100, units=400), _member(2, kg=50, units=200)], routed="SFG0042")
     out = await _run(conn, [{"plan_line_id": 1, "pkg_floor": "Packing Area"},
+                            {"plan_line_id": 2, "pkg_floor": "Packing Area"}], sfg="Nut Mix Base",
+                     process="Mixing")
+    assert out["shared_sfg_code"] == "Nut Mix Base"
+
+
+@pytest.mark.asyncio
+async def test_roasting_has_no_shared_sfg_each_product_keeps_its_own(indents):
+    """Roasting keeps each product's material apart: the merged card has no single
+    output, even when one is typed, and each packaging card takes its OWN routed SFG."""
+    conn = _RunConn([_member(1, kg=100, units=400), _member(2, kg=50, units=200)], routed="SFG0042")
+    out = await _run(conn, [{"plan_line_id": 1, "pkg_floor": "Packing Area"},
                             {"plan_line_id": 2, "pkg_floor": "Packing Area"}], sfg="Roasted Almonds")
-    assert out["shared_sfg_code"] == "Roasted Almonds"
+    gid = out["process_group_id"]
+    assert out["sfg_mode"] == "separate"
+    assert out["shared_sfg_code"] is None
+    assert conn.cards[f"MPG-{gid}-P1"]["output_code"] is None
+    assert conn.cards[f"MPG-{gid}-P1"]["output_kind"] == "WIP"
+    # each product's own routed code (the fake routes both to SFG0042)
+    assert [conn.cards[f"MPG-{gid}-PK{p}"]["input_code"] for p in (1, 2)] == ["SFG0042", "SFG0042"]
 
 
 @pytest.mark.parametrize("units, planned_kg, qty_kg, want", [

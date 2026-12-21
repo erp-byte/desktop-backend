@@ -28,6 +28,9 @@ CONFLICT = frozenset({
     "terminal_mismatch", "unknown_job_card", "cannot_add_before_released",
     "cannot_remove_started_first", "card_finished", "chain_finished", "rebuild_blocked",
     "cannot_remove_holding_material", "first_stage_requested",
+    # material_check.shortage_refusal: a job card is not created while its
+    # material is short in Stock Take.
+    "material_short",
 })
 # services/chain_floors: a floor the user may not put work on or take it off.
 FORBIDDEN = frozenset({"floor_not_allowed"})

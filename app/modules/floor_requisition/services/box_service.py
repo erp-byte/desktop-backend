@@ -452,6 +452,16 @@ async def print_boxes(conn, user, requisition_id: int, *, article: str, stock_ty
                                f"Box number {', '.join(map(str, taken))} is already on this request. "
                                "Generate the boxes again.", box_numbers=taken)
 
+    if req["job_card_id"] is None:
+        # A printed box is minted against a job card (its id and number go on the
+        # sticker and into sfg_box). A request raised for a process order has none
+        # until the job card is created; a box that already carries a sticker can
+        # still be scanned onto it.
+        raise RequisitionError(
+            422, "no_job_card_yet",
+            "This request is for a process order whose job card has not been created yet, so boxes "
+            "cannot be printed for it. Scan boxes that already have a sticker, or print once the job "
+            "card exists.", requisition_id=requisition_id)
     jc = await conn.fetchrow("SELECT job_card_number, entity FROM job_card_v2 WHERE job_card_id = $1",
                              req["job_card_id"])
     last = await conn.fetchval(_COUNTER_SQL, req["job_card_id"]) or 0

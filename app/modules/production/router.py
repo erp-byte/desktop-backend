@@ -4892,6 +4892,34 @@ async def update_plan_v2(request: Request, plan_id: int, body: PlanV2Update, use
     return result
 
 
+async def _material_gate(conn, plan_line_ids, qty_by_line=None):
+    """The refusal for creating job cards on these lines while a material they
+    need is short in Stock Take (material_check.shortage_refusal), or None."""
+    from app.modules.production.services.material_check import shortage_refusal
+    return await shortage_refusal(conn, plan_line_ids, qty_by_line)
+
+
+async def _uncarded_line_ids(conn, plan_id: int) -> list[int]:
+    """The plan's lines that have no live job card: the ones Approve will card."""
+    return [r["plan_line_id"] for r in await conn.fetch(
+        "SELECT l.plan_line_id FROM production_plan_line_v2 l "
+        "WHERE l.plan_id = $1 AND NOT EXISTS ("
+        "  SELECT 1 FROM job_card_v2 j WHERE j.plan_line_id = l.plan_line_id "
+        "  AND j.deleted_at IS NULL)", plan_id)]
+
+
+async def _attach_line_requests(conn, plan_line_ids) -> None:
+    """Floor requisitions raised for these lines before they had job cards go to
+    each line's FIRST card, the one its RM and PM are issued on."""
+    from app.modules.floor_requisition.services import requisition_service as _req_svc
+    for plid in plan_line_ids or []:
+        first = await conn.fetchval(
+            "SELECT job_card_id FROM job_card_v2 WHERE plan_line_id = $1 AND deleted_at IS NULL "
+            "ORDER BY step_number, job_card_id LIMIT 1", plid)
+        if first is not None:
+            await _req_svc.attach_line_requests(conn, plid, rm_job_card_id=first)
+
+
 @router.post("/plans-v2/{plan_id}/approve")
 async def approve_plan_v2(request: Request, plan_id: int, body: PlanV2Approve, background_tasks: BackgroundTasks, user=Depends(require_permission("production", "plans", "approve", action="create"))):
     from app.modules.production.services.plan_v2 import approve_plan
@@ -4902,7 +4930,13 @@ async def approve_plan_v2(request: Request, plan_id: int, body: PlanV2Approve, b
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
+                # Approve makes job cards for every article that has none; none
+                # are made while their material is short in Stock Take.
+                uncarded = await _uncarded_line_ids(conn, plan_id)
+                if uncarded:
+                    raise_if_refused(await _material_gate(conn, uncarded))
                 result = raise_if_refused(await approve_plan(conn, plan_id, _actor_name(user)))
+                await _attach_line_requests(conn, uncarded)
     except ServiceRefusal as refusal:
         # plan_incomplete lists the articles with no steps / a step with no
         # floor — nothing was approved.
@@ -5274,6 +5308,10 @@ async def create_line_job_cards_v2(
                 raise_if_refused(await consolidate_plan_lines_for_merge(
                     conn, plan_line_id, body.merge_plan_line_ids,
                 ))
+                # No job card while its material is short in Stock Take (the
+                # quantity being carded, not the whole line's).
+                raise_if_refused(await _material_gate(
+                    conn, [plan_line_id], {plan_line_id: (body.qty_kg, body.qty_units)}))
                 result = raise_if_refused(await create_job_cards_for_line(
                     conn,
                     plan_line_id,
@@ -5284,6 +5322,9 @@ async def create_line_job_cards_v2(
                     pkg_floor=floors[-1],
                     pkg_process=body.pkg_process,
                 ))
+                # Requests raised for this article before it had a job card now
+                # belong to its first card (where its RM and PM are issued).
+                await _attach_line_requests(conn, [plan_line_id])
                 # If this create means EVERY article on the plan now has job
                 # cards, release the plan (draft -> approved) — only for someone
                 # who may approve plans; otherwise it waits for a planner. No-op
@@ -5312,8 +5353,13 @@ async def create_line_job_cards_v2(
 
 
 class ProcessMergeValidateRequest(BaseModel):
-    """POST /plans-v2/merge-process/validate — the selected plans to cluster."""
+    """POST /plans-v2/merge-process/validate — the selected plans to cluster.
+
+    by: "rm" (default) groups products sharing a raw material; "process" groups
+    products that start with the same process. Both also need the same factory,
+    entity and stage-1 floor."""
     plan_ids: list[int]
+    by: str = "rm"
 
 
 @router.post("/plans-v2/merge-process/validate")
@@ -5330,7 +5376,27 @@ async def validate_process_merge_v2(
     from app.modules.production.services.plan_v2 import validate_process_merge
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
-        return await validate_process_merge(conn, body.plan_ids)
+        return await validate_process_merge(conn, body.plan_ids, by=body.by)
+
+
+class MaterialCheckRequest(BaseModel):
+    """POST /plans-v2/material-check — the plans whose RM + PM need to check."""
+    plan_ids: list[int]
+
+
+@router.post("/plans-v2/material-check")
+async def material_check_v2(
+    request: Request,
+    body: MaterialCheckRequest,
+    user=Depends(require_permission("production", "plans", action="view")),
+):
+    """RM and PM the given plans need (what their job cards will indent), against
+    Stock Take's current Fresh Stock. Read-only: shown before job cards are made.
+    """
+    from app.modules.production.services.material_check import check_plan_materials
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        return await check_plan_materials(conn, body.plan_ids)
 
 
 class ProcessMergeStepIn(BaseModel):
@@ -5389,6 +5455,11 @@ async def create_merged_process_run_v2(
                     _refuse_outside_warehouse(user, wh)
                 # Members on two factories are refused by the service (not_a_group).
                 gate = await _chain_floor_gate(conn, user, factories[0] if factories else None)
+                # No job card while its material is short in Stock Take.
+                raise_if_refused(await _material_gate(
+                    conn, body.plan_line_ids,
+                    {m.plan_line_id: (m.qty_kg, m.qty_units) for m in body.per_member
+                     if m.qty_kg is not None and m.qty_kg > 0}))
                 result = raise_if_refused(await create_merged_process_run(
                     conn,
                     plan_line_ids=body.plan_line_ids,
@@ -5397,6 +5468,15 @@ async def create_merged_process_run_v2(
                     created_by=(getattr(user, "full_name", None) or None),
                     floor_gate=gate,
                 ))
+                # Requests raised before the cards existed: RM to the shared
+                # stage-1 process card (it carries every member's RM indent), PM
+                # to each product's own packaging card.
+                from app.modules.floor_requisition.services import requisition_service as _req_svc
+                _stage1 = (result.get("process_job_card_ids") or [None])[0]
+                _pkg_of = {p["plan_line_id"]: p["job_card_id"] for p in result.get("packaging") or []}
+                for _plid in body.plan_line_ids:
+                    await _req_svc.attach_line_requests(
+                        conn, _plid, rm_job_card_id=_stage1, pm_job_card_id=_pkg_of.get(_plid))
                 # A merged run can card lines across several plans — release any
                 # plan that is now fully carded (no-op otherwise), only for
                 # someone who may approve plans; the outcome per plan goes back.
@@ -7449,6 +7529,56 @@ class BatchRenameRequest(BaseModel):
     batch_label: str | None = Field(default=None, max_length=120)
 
 
+# --- FG Output breakdown: SFG output + process loss per process ---
+
+class OutputLineIn(BaseModel):
+    sfg_name: str = Field(..., min_length=1, max_length=600)
+    sfg_kg: float | None = None
+    process_loss_kg: float | None = None
+
+
+class OutputLinesRequest(BaseModel):
+    lines: list[OutputLineIn]
+
+
+@router.get("/job-cards-v2/{job_card_id}/batches/{batch_id}/output-lines")
+async def get_output_lines_v2(
+    request: Request, job_card_id: int, batch_id: int,
+    user=Depends(require_permission("production", "job_cards", action="view")),
+):
+    """The SFG outputs this job card's process makes — one per raw material for a
+    step that keeps materials apart, one for a step that combines them — each
+    with the kg and process loss saved for this batch. The names are generated
+    (article + process short form), never typed."""
+    from app.modules.production.services.output_lines import get_lines
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        result = await get_lines(conn, job_card_id, batch_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Job card or batch not found")
+    return result
+
+
+@router.put("/job-cards-v2/{job_card_id}/batches/{batch_id}/output-lines")
+async def save_output_lines_v2(
+    request: Request, job_card_id: int, batch_id: int, body: OutputLinesRequest,
+    user=Depends(require_permission("production", "job_cards", "output", action="create")),
+):
+    """Save the batch's breakdown. Returns it with its totals; the screen puts
+    those in FG Actual Kg and Process Loss, which the accounting save persists."""
+    from app.modules.production.services.output_lines import save_lines
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            result = await save_lines(
+                conn, job_card_id, batch_id, [l.model_dump() for l in body.lines],
+                actor=_actor_name(user))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Job card or batch not found")
+    if result.get("error"):
+        raise HTTPException(status_code=400, detail={"error": result["error"], "message": result["message"]})
+    return result
+
 @router.post("/job-cards-v2/{job_card_id}/batches/open")
 async def batch_open_v2(
     request: Request,
@@ -8956,11 +9086,16 @@ class WipBoxItem(BaseModel):
     batch_code: str | None = None   # FE "Batch" → sfg_box.batch_code (the batch's display name)
     batch_id: int | None = None     # FE batch dropdown → sfg_box.batch_id (job_card_batch_v2, 8-digit bigint)
     units: int | None = None        # FE "Count"
+    # On a merged card whose process keeps each product's SFG separate: the
+    # packaging card of the product this box is for (GET …/wip-boxes `outputs`).
+    for_job_card_id: int | None = None
 
 
 class CreateWipBoxesRequest(BaseModel):
     boxes: list[WipBoxItem]
     expected_net_kg: float | None = None
+    # The same, for every box of the request that does not name its own.
+    for_job_card_id: int | None = None
 
 
 class UpdateWipBoxItem(BaseModel):
@@ -8994,7 +9129,10 @@ async def create_wip_boxes_endpoint(
     async with pool.acquire() as conn:
         async with conn.transaction():
             result = await create_wip_boxes(
-                conn, job_card_id, [b.model_dump() for b in body.boxes],
+                conn, job_card_id,
+                [{**b.model_dump(),
+                  "for_job_card_id": b.for_job_card_id if b.for_job_card_id is not None
+                  else body.for_job_card_id} for b in body.boxes],
                 expected_net_kg=body.expected_net_kg,
                 created_by=(user.full_name or user.phone),
             )
@@ -9036,10 +9174,14 @@ async def list_wip_boxes_endpoint(
     request: Request, job_card_id: int, user=Depends(require_permission("production", "job_cards", "box_printing", action="view")),
 ):
     """List the boxes produced by a WIP-stage JC (+ Σ net weight)."""
+    from app.modules.production.services.process_rules import separate_outputs
     from app.modules.production.services.sfg_box_service import get_boxes_for_jc
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
         result = await get_boxes_for_jc(conn, job_card_id)
+        # The products a box can be for, on a merged card whose process keeps
+        # each product's SFG separate; [] on every other card.
+        result["outputs"] = await separate_outputs(conn, job_card_id)
     return strip_cost_fields(
         result, getattr(user, "role_name", None),
         is_admin=getattr(user, "is_admin", False),

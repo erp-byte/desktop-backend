@@ -1553,6 +1553,8 @@ async def create_merged_process_run(
                p.warehouse AS warehouse_raw, p.status AS plan_status,
                (SELECT lower(trim(s.floor)) FROM production_plan_step_v2 s
                  WHERE s.plan_line_id = l.plan_line_id ORDER BY s.step_order LIMIT 1) AS floor1,
+               (SELECT lower(btrim(s.process_name)) FROM production_plan_step_v2 s
+                 WHERE s.plan_line_id = l.plan_line_id ORDER BY s.step_order LIMIT 1) AS process1,
                (SELECT string_agg(DISTINCT lower(trim(bl.material_sku_name)), ' | '
                                   ORDER BY lower(trim(bl.material_sku_name)))
                   FROM bom_line bl WHERE bl.bom_id = l.bom_id AND lower(bl.item_type)='rm') AS rm_fp,
@@ -1585,10 +1587,20 @@ async def create_merged_process_run(
                 "message": "Selected lines don't share one factory + entity + stage-1 floor."}
     # Relaxed RM rule: members need only share AT LEAST ONE common RM article
     # (not the whole set). Intersect their RM sets; empty => not mergeable.
+    # Or, sharing none, START WITH THE SAME PROCESS (same floor is checked just
+    # above): the "same process + factory + floor" merge, e.g. several kinds of
+    # dates all Sorting on one floor. The run still indents each member's own
+    # BOM RM on the shared stage-1 card, so nothing downstream needs a common RM.
     rm_sets = [set((r["rm_fp"] or "").split(" | ")) - {""} for r in rows]
     if not (set.intersection(*rm_sets) if rm_sets else set()):
-        return {"error": "no_common_rm",
-                "message": "Selected lines share no common raw-material article."}
+        firsts = {r.get("process1") for r in rows}
+        if len(firsts) != 1 or not next(iter(firsts)):
+            return {"error": "no_common_rm",
+                    "message": ("Selected lines share no common raw-material article and "
+                                "do not start with the same process.")}
+        if any(not s for s in rm_sets):
+            return {"error": "no_common_rm",
+                    "message": "A selected line's BOM has no raw-material lines."}
     started = [r["plan_line_id"] for r in rows if r["jc_started"]]
     if started:
         return {"error": "already_started",
@@ -1671,6 +1683,22 @@ async def create_merged_process_run(
         shared_sfg = await _resolve_sfg_seam_code(conn, primary["bom_id"])
     # shared_sfg may be None (unrouted RM): packaging still binds to the process
     # card by prev_job_card_id, which the box-scan gate accepts on its own.
+    #
+    # A SHARED SFG ONLY WHERE THE PROCESS MAKES ONE (services/process_rules):
+    # Mixing, Blending, Bar Forming, Krugger, Stuffing, Enrobing and Chocolate
+    # turn their inputs into one output. Every other process — Sorting, Roasting,
+    # De-seeding ... — keeps each product's material apart: ten products on one
+    # roasting card come out as ten SFGs. There the card has NO shared output
+    # code; each product's own SFG goes on its packaging card's input_code, and
+    # the card's boxes and hand-offs are per product (sfg_box_service,
+    # dispatch_process_group).
+    from app.modules.production.services.process_rules import is_common_sfg_process
+    common_sfg = is_common_sfg_process(wip_steps[-1].get("process"))
+    own_sfg: dict[int, str | None] = {}
+    if not common_sfg:
+        shared_sfg = None
+        for plid in member_ids:
+            own_sfg[plid] = await _resolve_sfg_seam_code(conn, by_line[plid]["bom_id"])
 
     def _stage_for(name: str) -> str:
         return (name or "").strip().lower().replace(" ", "_") or "wip"
@@ -1833,7 +1861,8 @@ async def create_merged_process_run(
             # away) rather than awaiting the process handoff. dispatch_process_group
             # still carries qty + mints WIP into it (its unlock CASE just no-ops).
             is_locked=False, status='unlocked', locked_reason=None,
-            prev_jc=last_process_jc, input_code=shared_sfg, output_code=None,
+            prev_jc=last_process_jc,
+            input_code=shared_sfg if common_sfg else own_sfg.get(plid), output_code=None,
             job_card_number=f"MPG-{group_id}-PK{plid}",
         )
         # PM (packaging material) is per-product — materialise on THIS card.
@@ -1860,6 +1889,9 @@ async def create_merged_process_run(
         "primary_plan_line_id": primary_line_id,
         "merged_qty_kg": merged_qty,
         "shared_sfg_code": shared_sfg,
+        # "common": one shared SFG feeds every packaging card. "separate": each
+        # product keeps its own SFG (its packaging card's input_code).
+        "sfg_mode": "common" if common_sfg else "separate",
         "process_job_card_ids": process_jc_ids,
         "packaging": packaging,
         "count": len(process_jc_ids) + len(packaging),
@@ -4465,7 +4497,7 @@ async def dispatch_process_group(conn, *, process_job_card_id: int,
     consumers = await conn.fetch(
         """
         SELECT job_card_id, plan_line_id, planned_qty_kg, planned_qty_units,
-               carried_qty_kg, status, locked_reason
+               carried_qty_kg, status, locked_reason, input_code, fg_sku_name
         FROM   job_card_v2
         WHERE  prev_job_card_id=$1 AND deleted_at IS NULL
         ORDER  BY job_card_id
@@ -4542,7 +4574,12 @@ async def dispatch_process_group(conn, *, process_job_card_id: int,
             conn,
             producer_job_card_id=process_job_card_id,
             consumer_job_card_id=c["job_card_id"],
-            sfg_code=src["output_code"], fg_sku_name=src["fg_sku_name"],
+            # A shared SFG when the card produces one; else this product's own
+            # (a separate-SFG process, services/process_rules): its SFG code, or
+            # with none its own article, never the primary product's.
+            sfg_code=src["output_code"] or c.get("input_code"),
+            fg_sku_name=(src["fg_sku_name"] if src["output_code"]
+                         else (c.get("fg_sku_name") or src["fg_sku_name"])),
             qty_kg=want, dispatch_id=audit["dispatch_id"],
             entity=src["entity"], recorded_by=dispatched_by,
         )
