@@ -48,11 +48,15 @@ class _Tx:
 
 class FakeConn:
     def __init__(self, *, outward="auto", sfg="auto", saved_on=None, insert_error=None,
-                 delete="DELETE 1"):
+                 delete="DELETE 1", dc=None, dc_error=None):
         self.outward = _outward() if outward == "auto" else outward
         self.sfg = _sfg() if sfg == "auto" else sfg
         self.saved_on, self.insert_error, self.delete = saved_on, insert_error, delete
+        # The challan columns (migration 161); dc_error is what a database without them raises.
+        self.dc = dc or {"customer_name": None, "customer_address": None, "from_site": None}
+        self.dc_error = dc_error
         self.inserts: list[tuple] = []
+        self.updates: list[tuple] = []
         self.calls: list[str] = []
 
     def is_in_transaction(self):
@@ -92,7 +96,25 @@ class FakeConn:
         if s.startswith("SELECT COUNT(*) AS boxes"):
             return {"boxes": len(self.inserts), "gross_weight": Decimal("12.345"),
                     "net_weight": Decimal("11.845")}
+        if s.startswith("SELECT customer_name, customer_address, from_site FROM outward"):
+            if self.dc_error:
+                raise self.dc_error
+            return self.dc if self.outward else None
+        if s.startswith("UPDATE outward SET customer_name"):
+            if self.dc_error:
+                raise self.dc_error
+            if self.outward is None:
+                return None
+            self.updates.append(args)
+            return {"customer_name": args[1], "customer_address": args[2], "from_site": args[3]}
         raise AssertionError(f"unexpected fetchrow: {s[:90]}")
+
+    async def fetch(self, sql, *args):
+        s = " ".join(sql.split())
+        self.calls.append(s)
+        if s.startswith("SELECT outward_id, carton_id") and "FROM outward_box" in s:
+            return []
+        raise AssertionError(f"unexpected fetch: {s[:90]}")
 
     async def execute(self, sql, *args):
         s = " ".join(sql.split())
@@ -239,3 +261,51 @@ def test_a_box_is_taken_off_and_one_not_there_is_refused():
     assert run(svc.remove_box(FakeConn(), 41000001, BOX))["removed"] == BOX
     err = refused(svc.remove_box(FakeConn(delete="DELETE 0"), 41000001, BOX))
     assert err.status == 404 and err.error == "box_not_on_outward"
+
+
+# ── The delivery challan ────────────────────────────────────────────────────
+
+ACME = {"customer_name": "Acme Retail", "customer_address": "12 Dock Road\nPune 411001",
+        "from_site": "W202"}
+
+
+def test_an_outward_reads_with_what_its_challan_prints():
+    out = run(svc.get_outward(FakeConn(dc=ACME), 41000001))
+    assert {k: out[k] for k in ACME} == ACME and out["dc_ready"] is True
+    assert out["invoice_number"] == "INV-101" and out["boxes"] == []
+
+
+def test_an_outward_still_reads_on_a_database_without_migration_161():
+    out = run(svc.get_outward(FakeConn(dc_error=asyncpg.UndefinedColumnError("no column")), 41000001))
+    assert out["dc_ready"] is False
+    assert (out["customer_name"], out["customer_address"], out["from_site"]) == (None, None, None)
+    assert out["invoice_number"] == "INV-101" and out["totals"]["boxes"] == 0
+
+
+def test_the_challan_details_are_saved_trimmed_and_the_site_by_its_canonical_name():
+    conn = FakeConn()
+    out = run(svc.save_dc_details(conn, 41000001, customer_name="  Acme Retail ",
+                                  customer_address=" 12 Dock Road\nPune 411001 \n",
+                                  from_site="Warehouse W202"))
+    assert conn.updates == [(41000001, "Acme Retail", "12 Dock Road\nPune 411001", "W202")]
+    assert out == {"outward_id": 41000001, **ACME, "dc_ready": True}
+
+
+@pytest.mark.parametrize("over, error", [
+    ({"customer_name": "   "}, "customer_required"),
+    ({"customer_name": "x" * 201}, "customer_too_long"),
+    ({"customer_address": None}, "address_required"),
+    ({"customer_address": "x" * 1001}, "address_too_long"),
+    ({"from_site": ""}, "from_site_invalid"),
+    ({"from_site": "Customer godown"}, "from_site_invalid"),   # not one of our sites
+    ({"from_site": "Cold Storage"}, "from_site_invalid"),      # a label, not a store
+])
+def test_challan_details_that_cannot_be_printed_are_refused(over, error):
+    conn = FakeConn()
+    err = refused(svc.save_dc_details(conn, 41000001, **{**ACME, **over}))
+    assert err.status == 422 and err.error == error and conn.updates == []
+
+
+def test_challan_details_for_an_unknown_outward_are_refused():
+    err = refused(svc.save_dc_details(FakeConn(outward=None), 5, **ACME))
+    assert err.status == 404 and err.error == "outward_not_found"

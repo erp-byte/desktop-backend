@@ -6,6 +6,7 @@
     GET    /api/v1/outward/{outward_id}/box-lookup      ?code= a scanned box's details from sfg_box (create)
     POST   /api/v1/outward/{outward_id}/boxes           save a scanned box with its gross weight (create)
     DELETE /api/v1/outward/{outward_id}/boxes/{carton_id}  take a box off (create)
+    PUT    /api/v1/outward/{outward_id}/dc              the customer and site its delivery challan prints (create)
 
 An outward is opened with the invoice number, transport details and the empty
 carton weight. Each scanned box is looked up in sfg_box, the operator types its
@@ -16,7 +17,13 @@ Gated on the `outward` permission module: view / create. Admins hold both
 (migration 156) and so does the `outward` role (157_outward_role.sql). The actor
 of each step is the access token's user; no body field can name one.
 
-Until migration 156 has been run these routes answer 503 "not installed".
+An outward prints a delivery challan and gate pass. The web app draws them from
+GET /{outward_id}; PUT /{outward_id}/dc keeps the customer's name and address
+and the site the goods leave from, which the outward is not opened with
+(app/db/161_outward_dc.sql).
+
+Until migration 156 has been run these routes answer 503 "not installed". Until
+161 has been run only PUT …/dc does; GET /{outward_id} answers dc_ready false.
 """
 from __future__ import annotations
 
@@ -51,6 +58,14 @@ class SaveBoxBody(BaseModel):
     # The raw QR: a carton sticker's box id, or a warehouse label's {"tx","bi"}.
     code: str = Field(..., min_length=1, max_length=2000)
     gross_weight: Union[float, str]
+
+
+class DcDetailsBody(BaseModel):
+    customer_name: str = Field(..., min_length=1, max_length=svc.MAX_CUSTOMER_NAME)
+    # As typed: may be several lines.
+    customer_address: str = Field(..., min_length=1, max_length=svc.MAX_CUSTOMER_ADDRESS)
+    # One of our sites, by any spelling the site table knows.
+    from_site: str = Field(..., min_length=1, max_length=100)
 
 
 def _http(exc: svc.OutwardError) -> HTTPException:
@@ -154,5 +169,27 @@ async def remove_box(
             return await svc.remove_box(conn, outward_id, carton_id)
     except svc.OutwardError as exc:
         raise _http(exc) from None
+    except asyncpg.UndefinedTableError:
+        raise _not_installed() from None
+
+
+@router.put("/{outward_id}/dc")
+async def save_dc_details(
+    request: Request, outward_id: int, body: DcDetailsBody,
+    user: AuthUser = Depends(_perm("create")),
+) -> dict[str, Any]:
+    pool = request.app.state.db_pool
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            return await svc.save_dc_details(
+                conn, outward_id, customer_name=body.customer_name,
+                customer_address=body.customer_address, from_site=body.from_site)
+    except svc.OutwardError as exc:
+        raise _http(exc) from None
+    except asyncpg.UndefinedColumnError:
+        raise HTTPException(503, detail={
+            "error": "outward_dc_not_installed",
+            "message": "Print DC is not installed yet: run migration 161_outward_dc.sql.",
+            "details": {}}) from None
     except asyncpg.UndefinedTableError:
         raise _not_installed() from None

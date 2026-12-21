@@ -15,6 +15,12 @@ The browser sends the box id and the gross weight, nothing else: the article
 details come from sfg_box and the net weight is worked out here from the
 outward's own empty carton weight.
 
+An outward prints a delivery challan and gate pass in the inter-unit transfer's
+format. It goes to a customer, not to one of our sites, so the customer's name
+and address and the site the goods leave from are asked for at Print DC and
+kept on the outward (app/db/161_outward_dc.sql). They are read apart from the
+rest of the outward, so the module works before that migration has been run.
+
 Refusals are raised as OutwardError (the router turns them into HTTP errors).
 Every write must run inside the caller's transaction.
 """
@@ -27,6 +33,7 @@ from typing import Any, Optional
 import asyncpg
 
 from app.core.helpers import insert_with_pk_retry, new_short_time_id
+from app.core.sites import canonical_site, to_sites
 
 MAX_PAGE_SIZE = 200
 INVOICE_INDEX = "uq_outward_invoice"
@@ -37,6 +44,12 @@ _MAX_KG = Decimal("999999999999.999")
 
 OUTWARD_COLS = """outward_id, invoice_number, transporter_name, vehicle_number, driver_name,
                   driver_phone, lr_number, empty_carton_weight, created_by, created_at"""
+
+# What the delivery challan prints that the outward was not opened with
+# (migration 161). Kept out of OUTWARD_COLS so every other read works without it.
+DC_COLS = "customer_name, customer_address, from_site"
+MAX_CUSTOMER_NAME = 200
+MAX_CUSTOMER_ADDRESS = 1000
 
 BOX_COLS = """outward_id, carton_id, item_type, article, sfg_code, job_card_id, job_card_number,
               batch_code, units, label_net_weight, label_gross_weight, empty_carton_weight,
@@ -271,14 +284,66 @@ async def _outward(conn, outward_id: int, *, lock: bool = False):
     return row
 
 
+async def _dc_details(conn, outward_id: int) -> dict[str, Any]:
+    """The customer and the site the delivery challan prints. `dc_ready` is
+    False, and the three are None, on a database without migration 161."""
+    try:
+        # A savepoint when the caller is in a transaction, so a missing column
+        # does not spoil it.
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                f"SELECT {DC_COLS} FROM outward WHERE outward_id = $1", outward_id)
+    except asyncpg.UndefinedColumnError:
+        return {"customer_name": None, "customer_address": None, "from_site": None,
+                "dc_ready": False}
+    return {"customer_name": row["customer_name"] if row else None,
+            "customer_address": row["customer_address"] if row else None,
+            "from_site": row["from_site"] if row else None,
+            "dc_ready": True}
+
+
 async def get_outward(conn, outward_id: int) -> dict[str, Any]:
-    """The outward, its boxes (latest scan first) and their totals."""
+    """The outward, what its delivery challan prints, its boxes (latest scan
+    first) and their totals."""
     row = await _outward(conn, outward_id)
+    dc = await _dc_details(conn, outward_id)
     boxes = await conn.fetch(
         f"""SELECT {BOX_COLS} FROM outward_box WHERE outward_id = $1
              ORDER BY scanned_at DESC, carton_id""", outward_id)
     totals = await conn.fetchrow(_TOTALS_SQL, outward_id)
-    return {**_shape(row), "boxes": [_shape(b) for b in boxes], "totals": _totals(totals)}
+    return {**_shape(row), **dc, "boxes": [_shape(b) for b in boxes], "totals": _totals(totals)}
+
+
+async def save_dc_details(conn, outward_id: int, *, customer_name: Any, customer_address: Any,
+                          from_site: Any) -> dict[str, Any]:
+    """Keep what the delivery challan prints: the customer the goods go to, and
+    our site they leave from. The site is stored by its canonical name, so the
+    challan can print its name and address from the site table. Saving again
+    replaces all three.
+
+    Raises asyncpg.UndefinedColumnError on a database without migration 161."""
+    name = _text(customer_name)
+    if not name:
+        raise OutwardError(422, "customer_required", "Enter the customer name.")
+    if len(name) > MAX_CUSTOMER_NAME:
+        raise OutwardError(422, "customer_too_long",
+                           f"Customer name can be at most {MAX_CUSTOMER_NAME} characters.")
+    address = _text(customer_address)
+    if not address:
+        raise OutwardError(422, "address_required", "Enter the customer address.")
+    if len(address) > MAX_CUSTOMER_ADDRESS:
+        raise OutwardError(422, "address_too_long",
+                           f"Customer address can be at most {MAX_CUSTOMER_ADDRESS} characters.")
+    site = canonical_site(_text(from_site))
+    if site not in to_sites():
+        raise OutwardError(422, "from_site_invalid", "Choose the site the goods are sent from.")
+    row = await conn.fetchrow(
+        f"""UPDATE outward SET customer_name = $2, customer_address = $3, from_site = $4
+             WHERE outward_id = $1
+         RETURNING {DC_COLS}""", outward_id, name, address, site)
+    if row is None:
+        raise OutwardError(404, "outward_not_found", f"Outward {outward_id} was not found.")
+    return {"outward_id": outward_id, **dict(row), "dc_ready": True}
 
 
 # ── Its boxes ───────────────────────────────────────────────────────────────
