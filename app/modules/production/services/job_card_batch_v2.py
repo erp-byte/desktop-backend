@@ -262,16 +262,15 @@ async def close_batch(conn, *, batch_id: int,
                       # stays at this JC's stage.
                       dispatch_qty_kg: float | None = None,
                       notes: str | None = None,
-                      # Balance lock: an unbalanced batch may not close. The UI
-                      # passes is_balanced from the live accounting (per-BOM
-                      # tolerance). allow_unbalanced=True is the admin /
-                      # floor-manager override (the route requires a reason).
-                      allow_unbalanced: bool = False,
-                      closed_by: str | None = None,
-                      # Why an admin / floor manager closed it unbalanced —
-                      # recorded as a 'deviation' remark on the card.
-                      override_reason: str | None = None) -> dict:
+                      closed_by: str | None = None) -> dict:
     """Close a batch and propagate its produced qty downstream in one txn.
+
+    The batch's accounting is NOT a gate (user's decision, 21 Dec 2026): a
+    batch closes whether or not its figures tally. `is_balanced` and
+    `balance_difference_qty` are kept on the batch row so the Accounting
+    screen can show a mismatch in colour; nothing here refuses on them and no
+    reason is asked for. (Until then a difference beyond the BOM's tolerance
+    refused the close unless an admin / floor manager typed a reason.)
 
     Side effects:
       1. UPDATE job_card_batch_v2 -> status='closed', produced_qty_kg,
@@ -399,21 +398,6 @@ async def close_batch(conn, *, batch_id: int,
                 ),
             }
         yield_pct = round(raw_yield, 3)
-
-    # ── BALANCE LOCK (R9 at batch level) ──────────────────────────────────
-    # An unbalanced batch may NOT close, judged on the saved per-batch
-    # accounting (the same source complete_job_card checks, against the
-    # BOM's tolerance); the screen's verdict counts only when nothing is
-    # saved yet. `allow_unbalanced` is the admin / floor-manager override
-    # (the route requires a reason); it is recorded on the card below.
-    from app.modules.production.services import balance_override as _bo
-    refusal, unbalanced_override = await _bo.batch_balance_check(
-        conn, job_card_id=resolved_jc_id, batch_id=batch_id,
-        batch_number=batch["batch_number"], ui_is_balanced=is_balanced,
-        ui_difference_kg=balance_difference_qty, allow_unbalanced=allow_unbalanced,
-    )
-    if refusal is not None:
-        return refusal
 
     # What the card already sent on (a Dispatch while this batch was open): its
     # output can't drop below that, and the auto-dispatch below sends only what
@@ -656,15 +640,6 @@ async def close_batch(conn, *, batch_id: int,
                 dispatch_id=dispatch_row["dispatch_id"] if dispatch_row else None,
                 entity=jc["entity"], recorded_by=closed_by,
             )
-
-    if unbalanced_override is not None:
-        await _bo.record_override_remark(
-            conn, job_card_id=resolved_jc_id, recorded_by=closed_by,
-            content=_bo.override_remark(
-                unbalanced_override["difference_kg"], unbalanced_override["allowed_kg"],
-                _bo.clean_reason(override_reason), what=f"Batch {batch['batch_number']}",
-                action="closed"),
-        )
 
     # The batch's printed SFG boxes have gone on with its output: DISPATCHED.
     from app.modules.production.services.sfg_box_service import sync_dispatched_boxes

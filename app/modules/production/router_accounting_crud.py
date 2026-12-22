@@ -25,6 +25,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.modules.auth.middleware import require_permission
 from app.modules.production.services import jc_accounting_crud as svc
+from app.modules.production.services.roles import (
+    CLOSED_BATCH_EDIT_REFUSAL, is_production_head,
+)
 
 router = APIRouter(prefix="/api/v1/production/accounting", tags=["Accounting CRUD"])
 
@@ -163,17 +166,15 @@ def _raise(result: dict) -> None:
         raise HTTPException(status_code=_STATUS.get(err, 400), detail=result)
 
 
-def _guard_override(body_override: bool, user) -> bool:
-    """admin_override is admin-only; a non-admin sending it is an error, not a
+async def _guard_override(conn, body_override: bool, user) -> bool:
+    """admin_override (editing a closed batch's record) is the production
+    head's since 21 Dec 2026 — until then the admins'; an admin now needs the
+    production_head role. Anyone else sending it is an error, not a
     silently-ignored flag — otherwise the caller believes it took effect."""
     if not body_override:
         return False
-    if not bool(getattr(user, "is_admin", False)):
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "admin_override_forbidden",
-                    "message": "admin_override requires an admin account."},
-        )
+    if not await is_production_head(conn, user):
+        raise HTTPException(status_code=403, detail=dict(CLOSED_BATCH_EDIT_REFUSAL))
     return True
 
 
@@ -205,10 +206,10 @@ async def create_accounting_record(
                                     action="close")),
 ):
     """Create the record for a batch. 409 if one already exists — use PUT."""
-    override = _guard_override(body.admin_override, user)
     pool = request.app.state.db_pool
     payload = body.model_dump()
     async with pool.acquire() as conn:
+        override = await _guard_override(conn, body.admin_override, user)
         async with conn.transaction():
             result = await svc.create_record(
                 conn, **ids, payload=payload,
@@ -232,10 +233,10 @@ async def update_accounting_record(
     one UPDATE per changed scalar / line. Untouched lines are not rewritten, so
     the JC edit log stays a record of real operator edits.
     """
-    override = _guard_override(body.admin_override, user)
     pool = request.app.state.db_pool
     payload = body.model_dump()
     async with pool.acquire() as conn:
+        override = await _guard_override(conn, body.admin_override, user)
         async with conn.transaction():
             result = await svc.update_record(
                 conn, **ids, payload=payload,
@@ -250,8 +251,8 @@ async def delete_accounting_record(
     request: Request,
     ids: dict = Depends(_ids),
     admin_override: bool = Query(False,
-                                 description="Admin-only: allow deleting a "
-                                             "completed/closed JC's record"),
+                                 description="Production head only: allow deleting "
+                                             "a completed/closed JC's record"),
     user=Depends(require_permission("production", "job_cards", "accounting",
                                     action="close")),
 ):
@@ -261,14 +262,12 @@ async def delete_accounting_record(
     deleted_at / deleted_by. The summary row is recomputed rather than deleted
     so job_card_accounting_v2 always describes rows that still exist.
 
-    Refused on a completed / closed JC without admin_override: an emptied record
-    computes total_input = 0, which puts the balance check on its
-    absolute-tolerance branch and would read as "balanced" — leaving a closed
-    job card whose figures are gone but whose close gate is still satisfied.
+    Refused on a completed / closed JC without admin_override (the production
+    head's): it would leave a closed job card whose figures are gone.
     """
-    override = _guard_override(admin_override, user)
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
+        override = await _guard_override(conn, admin_override, user)
         async with conn.transaction():
             result = await svc.delete_record(
                 conn, **ids, actor=user.full_name or user.phone,

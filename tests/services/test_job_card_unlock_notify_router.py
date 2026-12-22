@@ -138,7 +138,7 @@ def test_closing_a_batch_that_unlocked_nothing_notifies_nobody(scheduled, monkey
 
 def test_a_refused_batch_close_notifies_nobody(scheduled, monkeypatch):
     async def close(conn, **kw):
-        return {"error": "batch_unbalanced", "unlocked_job_card_id": DOWNSTREAM}
+        return {"error": "accounting_stale", "unlocked_job_card_id": DOWNSTREAM}
 
     monkeypatch.setattr(batch_svc, "close_batch", close)
     with pytest.raises(HTTPException):

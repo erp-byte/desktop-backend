@@ -5245,9 +5245,7 @@ async def _derive_accounting_payload(conn, job_card_id: int) -> dict:
 async def complete_job_card(conn, *, job_card_id: int,
                              force: bool = False,
                              request_id: int | None = None,
-                             completed_by: str | None = None,
-                             override_allowed: bool = False,
-                             override_reason: str | None = None) -> dict:
+                             completed_by: str | None = None) -> dict:
     """Move a v2 JC from 'in_progress' to 'completed'.
 
     Side effects:
@@ -5257,19 +5255,17 @@ async def complete_job_card(conn, *, job_card_id: int,
           compute end_time - start_time as a fallback for JCs that didn't
           use multi-shift capture.
 
-    R9 closure gate:
-        Reads job_card_accounting_v2.is_balanced. When False, refuses with
-        {"error": "unbalanced", ...} unless the caller supplies BOTH
-        force=True AND a request_id - an R8 maker-checker amendment of
-        type 'unbalanced_close_override' that has been approved. The
-        approved-status check on the request_id is enforced at the
-        amendment service layer (B11); until B11 ships, the request_id
-        is accepted as an audit-trail token only.
+    Accounting is NOT a gate (user's decision, 21 Dec 2026):
+        A job card completes whether or not its batches' accounting tallies.
+        Each batch's is_balanced / balance_difference_qty stays on its
+        accounting row and the Accounting screen shows a mismatch in colour,
+        but nothing here refuses on it, and no reason is asked for. Until
+        then a difference beyond the BOM's tolerance refused the completion
+        unless an admin / floor manager typed a reason.
 
-        Or: `override_allowed` (the caller is an admin or a floor manager —
-        the route decides) plus an `override_reason` completes it anyway;
-        that is stamped as a forced close by `completed_by` and recorded
-        as a 'deviation' remark with how far off it was (balance_override).
+        `force` + `request_id` (an approved 'unbalanced_close_override'
+        amendment) are still accepted from older callers: a valid one stamps
+        the card as force-closed, as before. Nothing needs it any more.
 
     R13 closure gate:
         Refuses if any batch row for this JC is still 'open'. Batches must
@@ -5334,54 +5330,17 @@ async def complete_job_card(conn, *, job_card_id: int,
             ),
         }
 
-    # ── R9: reject when accounting is unbalanced unless caller force-
-    # overrides with an R8-approved request_id. is_balanced is the
-    # canonical truth from the most recent accounting summary save (B4).
-    # If no accounting row exists yet, treat as unbalanced (operator
-    # must save accounting before close).
-    # FOR UPDATE locks the accounting rows so a concurrent B4 save can't
-    # flip is_balanced between this read and the JC status UPDATE below.
-    #
-    # Migration 049: job_card_accounting_v2 is now per-(JC, batch). A JC
-    # is closeable iff EVERY existing row reads is_balanced = true.
-    # bool_and short-circuits in PG so an unbalanced batch fails the
-    # aggregate; SUM(diff) surfaces the cumulative variance for the
-    # error envelope. NULL is_balanced (legacy rows pre-B4) treated as
-    # FALSE conservatively — must save accounting once before closing.
-    # When no rows exist (fresh JC, COUNT(*)=0), trip the self-heal path.
-    #
-    # PG quirk: `FOR UPDATE` and aggregate functions can't appear in the
-    # same query (PG errors with "FOR UPDATE is not allowed with
-    # aggregate functions"). Lock the rows in a CTE first, then
-    # aggregate over the CTE result — the row-locks acquired in the CTE
-    # carry through to the outer query.
-    acct = await conn.fetchrow(
-        """
-        WITH locked AS (
-            SELECT is_balanced, balance_difference_qty
-            FROM   job_card_accounting_v2
-            WHERE  job_card_id = $1
-            FOR    UPDATE
-        )
-        SELECT BOOL_AND(COALESCE(is_balanced, FALSE)) AS is_balanced,
-               COALESCE(SUM(balance_difference_qty), 0) AS balance_difference_qty,
-               COUNT(*) AS row_count
-        FROM   locked
-        """,
+    # ── Accounting: not a gate (21 Dec 2026, see the docstring). A card with
+    # no accounting row at all still gets one derived from what was saved
+    # (outputs + consumption + byproducts + balance materials) so the
+    # Accounting screen and the reports have a summary to show — /outputs does
+    # not write one, and older clients never call /accounting/summary. If it
+    # can't be derived the card completes anyway.
+    has_accounting = await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM job_card_accounting_v2 WHERE job_card_id = $1)",
         job_card_id,
     )
-    # COUNT(*) = 0 means no rows yet — trip the self-heal path below.
-    if acct is not None and acct["row_count"] == 0:
-        acct = None
-    if acct is None:
-        # Self-heal: derive an accounting payload from the persisted raw
-        # data (outputs + consumption + byproducts + balance_materials)
-        # and run save_accounting inline. Otherwise the operator gets a
-        # confusing 400 ("Accounting summary not saved yet") even after
-        # a successful Save Output — because /outputs doesn't fire
-        # /accounting/summary as a side effect, and older client builds
-        # don't fire it explicitly. With this fallback, /complete always
-        # has an accounting row to read.
+    if not has_accounting:
         from app.modules.production.services.jc_accounting_v2 import save_accounting
         derived = await _derive_accounting_payload(conn, job_card_id)
         save_result = await save_accounting(
@@ -5391,51 +5350,16 @@ async def complete_job_card(conn, *, job_card_id: int,
             saved_by=completed_by,
         )
         if save_result.get("error"):
-            return {
-                "error": "accounting_save_failed",
-                "message": (
-                    "Couldn't auto-derive an accounting summary: "
-                    f"{save_result.get('message') or save_result.get('error')}. "
-                    "Save the summary manually before completing."
-                ),
-                "underlying": save_result,
-            }
-        # Re-read the now-saved row with FOR UPDATE so the rest of the
-        # gate runs on a stable snapshot. Same CTE-then-aggregate pattern
-        # as above — PG forbids FOR UPDATE alongside aggregates in one
-        # query, so the lock lives in a CTE and the aggregation happens
-        # over the locked snapshot.
-        acct = await conn.fetchrow(
-            """
-            WITH locked AS (
-                SELECT is_balanced, balance_difference_qty
-                FROM   job_card_accounting_v2
-                WHERE  job_card_id = $1
-                FOR    UPDATE
+            logger.warning(
+                "complete_job_card: no accounting summary could be derived for jc=%s (%s); "
+                "completing without one",
+                job_card_id, save_result.get("message") or save_result.get("error"),
             )
-            SELECT BOOL_AND(COALESCE(is_balanced, FALSE)) AS is_balanced,
-                   COALESCE(SUM(balance_difference_qty), 0) AS balance_difference_qty,
-                   COUNT(*) AS row_count
-            FROM   locked
-            """,
-            job_card_id,
-        )
-        if acct is not None and acct["row_count"] == 0:
-            acct = None
-        if acct is None:
-            return {
-                "error": "no_accounting",
-                "message": (
-                    "Auto-derive succeeded but no accounting row materialised "
-                    "(unexpected). Save the summary manually."
-                ),
-            }
 
-    # If unbalanced, the only path forward is an R8 amendment override.
-    # C1 fix: the request_id has to actually exist, point at this JC, and
-    # be the right type. B11 will add the status='approved' enforcement;
-    # for now we at least validate the row IS what it claims to be so a
-    # random integer can't bypass the gate.
+    # An older caller's force + request_id (an 'unbalanced_close_override'
+    # amendment). Nothing needs it since 21 Dec 2026; when one is sent it is
+    # still checked — it has to exist, point at this JC, be the right type
+    # and be approved — and a valid one stamps the card as force-closed.
     override_valid = False
     if force and request_id is not None:
         amendment = await conn.fetchrow(
@@ -5486,55 +5410,7 @@ async def complete_job_card(conn, *, job_card_id: int,
             }
         override_valid = True
 
-    # Unbalanced and no approved amendment: say how far off, how much is
-    # allowed and who can complete it — or, for an admin / floor manager who
-    # typed a reason, complete it anyway and put the why on the card.
-    reason_override: str | None = None
-    unbalanced_note: str | None = None
-    if not acct["is_balanced"] and not override_valid:
-        from app.modules.production.services import balance_override as bo
-        worst = await conn.fetchrow(
-            """
-            SELECT a.balance_difference_qty, a.total_input_qty, b.batch_number
-            FROM   job_card_accounting_v2 a
-            LEFT   JOIN job_card_batch_v2 b ON b.batch_id = a.batch_id
-            WHERE  a.job_card_id = $1 AND COALESCE(a.is_balanced, FALSE) = FALSE
-            ORDER  BY abs(COALESCE(a.balance_difference_qty, 0)) DESC
-            LIMIT  1
-            """,
-            job_card_id,
-        )
-        diff_src = (worst["balance_difference_qty"]
-                    if worst and worst["balance_difference_qty"] is not None
-                    else acct["balance_difference_qty"])
-        diff = float(diff_src or 0)
-        allowed = bo.allowed_difference_kg(
-            worst["total_input_qty"] if worst else None,
-            await bo.tolerance_for_job_card(conn, job_card_id),
-        )
-        batch_number = worst["batch_number"] if worst else None
-        what = f"Batch {batch_number}" if batch_number is not None else "This job card"
-        # Completing has no separate override flag: only a typed reason from an
-        # admin / floor manager is an override attempt. A plain COMPLETE gets
-        # the numbers; a reason that says nothing is asked for again.
-        if not override_allowed or not (override_reason or "").strip():
-            return {
-                "error": "unbalanced",
-                "balance_difference_qty": diff,
-                "allowed_difference_kg": round(allowed, 3),
-                "batch_number": batch_number,
-                "message": bo.unbalanced_message(diff, allowed, what=what),
-            }
-        reason_override = bo.clean_reason(override_reason)
-        if reason_override is None:
-            return {
-                "error": "override_reason_required",
-                "balance_difference_qty": diff,
-                "allowed_difference_kg": round(allowed, 3),
-                "message": "Type a reason for completing this job card although it doesn't balance.",
-            }
-        unbalanced_note = bo.override_remark(diff, allowed, reason_override, what="Job card")
-    forced = override_valid or reason_override is not None
+    forced = override_valid
 
     # Fallback total_time_min only when shift log didn't populate it.
     use_fallback = (jc["total_time_min"] is None or float(jc["total_time_min"]) == 0)
@@ -5563,10 +5439,6 @@ async def complete_job_card(conn, *, job_card_id: int,
         request_id if override_valid else None,
         completed_by if forced else None,
     )
-    if unbalanced_note is not None:
-        from app.modules.production.services import balance_override as bo
-        await bo.record_override_remark(conn, job_card_id=job_card_id,
-                                        content=unbalanced_note, recorded_by=completed_by)
     # The stage is done: what it produced but didn't dispatch goes on, so the next
     # stage isn't left waiting (agreed 2026-10-24).
     sent_on = await send_on_remaining_output(

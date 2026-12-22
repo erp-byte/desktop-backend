@@ -484,9 +484,8 @@ async def _close_the_batch(conn, fx, produced=149.8, notes=None):
     return await batch_svc.close_batch(
         conn, batch_id=fx["batch_id"], job_card_id=fx["job_card_id"],
         produced_qty_kg=produced, closed_by="test", notes=notes,
-        # The record under test is deliberately unbalanced; the balance gate is
-        # a separate concern and has its own tests.
-        allow_unbalanced=True,
+        # The record under test is deliberately unbalanced; a batch closes
+        # whether or not it balances (21 Dec 2026).
     )
 
 

@@ -352,6 +352,26 @@ def test_a_completed_card_may_still_complete_its_batch(monkeypatch, no_wip):
     assert out["closed"] is True
 
 
+def test_a_batch_that_does_not_balance_still_closes(monkeypatch, no_wip):
+    """No balance lock (21 Dec 2026). The saved accounting isn't read for a
+    verdict, no reason is asked for and no remark is written; what the screen
+    worked out is kept on the batch row for the Accounting screen's colour."""
+    conn = _batch_close_conn()
+    captured = {}
+    stored = conn.rows["UPDATE job_card_batch_v2"]
+
+    def _update(args):
+        captured["args"] = args
+        return stored
+    conn.rows["UPDATE job_card_batch_v2"] = _update
+
+    out = _close_batch(conn, monkeypatch, 50.0, is_balanced=False, balance_difference_qty=-4.2)
+    assert out["closed"] is True
+    assert not any(s.startswith("SELECT is_balanced") for s in conn.sql)
+    assert not any("job_card_remarks_v2" in w for w in conn.writes)
+    assert False in captured["args"] and -4.2 in captured["args"]
+
+
 def test_the_batch_close_does_not_send_twice_what_a_dispatch_already_sent(monkeypatch, no_wip):
     """Saved 50 kg, Dispatched 50 kg while the batch was open, then completed the
     batch on the same 50 kg: nothing more goes."""
@@ -425,7 +445,8 @@ def test_record_output_refuses_to_lower_output_below_dispatched(monkeypatch):
 
 
 def test_the_outputs_route_refuses_before_its_first_write():
-    """The admin_override re-save of a closed batch runs this before its UPDATEs."""
+    """The production head's re-save of a closed batch (admin_override) runs
+    this before its UPDATEs."""
     conn = _Script(vals={"SELECT dispatched_to_next_kg FROM job_card_v2": 50.0,
                          "SELECT COALESCE(SUM(output_qty_kg), 0) FROM job_card_output_v2": 10.0})
     body = PR.RecordOutputV2Request(output_qty_kg=30.0, batch_id=55, admin_override=True)

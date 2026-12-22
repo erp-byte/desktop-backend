@@ -6844,10 +6844,10 @@ class RecordOutputV2Request(BaseModel):
     # None → server-side defaulting from the JC's open batch (see
     # record_output_v2 handler).
     batch_id:         int | None = None
-    # Stage 3 polish: admin-only override that permits a save against
-    # a closed / cancelled batch.  The handler validates the caller
-    # actually has is_admin before honouring it; a non-admin sending
-    # this flag gets a 403.
+    # Permits a save against a closed / cancelled batch: the production
+    # head's since 21 Dec 2026 (until then the admins'; the field keeps its
+    # name so clients don't have to change). The handler checks the caller
+    # holds the production_head role; anyone else sending it gets a 403.
     admin_override:   bool       = False
 
     # ── Stage 4: Save Output is the last step ────────────────────────
@@ -6871,13 +6871,11 @@ class RecordOutputV2Request(BaseModel):
     control_sample_kg:      float | None = None
     extra_give_away_qty:    float        = 0.0
     yield_pct:              float | None = None
+    # Kept on the batch row so the Accounting screen can show a mismatch in
+    # colour. They never stop the batch completing (21 Dec 2026).
     is_balanced:            bool  | None = None
     balance_difference_qty: float | None = None
     closure_remarks:        str   | None = None
-    # Complete even though the accounting is unbalanced: admins and floor
-    # managers only, and only with a typed reason (recorded on the card).
-    allow_unbalanced:       bool         = False
-    override_reason:        str   | None = None
     # Operator-chosen partial dispatch. Removing the Close Batch button
     # must NOT remove this decision -- omitted means "the whole produced
     # qty flows to the next JC", which is the legacy behaviour and not
@@ -7075,25 +7073,21 @@ async def record_output_v2(
                 # writes body.output_qty_kg onto a closed batch.
                 fg_note = await _fg_from_boxes_into(
                     conn, job_card_id, resolved_batch_id, body, user.full_name or user.phone)
-                # Closed/cancelled batches reject writes by default.
-                # Admin override (Stage 3 polish) lets admins correct
-                # output post-close.  Non-admin senders of the override
-                # flag get a 403 — surface the role check explicitly
-                # rather than letting the write slip through and a
-                # different gate (e.g. lock) absorb the mistake.
+                # Closed/cancelled batches reject writes by default. The
+                # production head may correct output after the close (it
+                # was the admins' until 21 Dec 2026; an admin now needs the
+                # production_head role like anyone else). Anyone else
+                # sending the flag gets a 403 — the role check is surfaced
+                # explicitly rather than letting the write slip through and
+                # a different gate (e.g. lock) absorb the mistake.
                 if row["status"] not in ("open",):
                     if body.admin_override:
-                        if not user.is_admin:
-                            raise HTTPException(
-                                status_code=403,
-                                detail={
-                                    "error": "admin_override_forbidden",
-                                    "message": (
-                                        "admin_override is restricted to "
-                                        "users with the admin role."
-                                    ),
-                                },
-                            )
+                        from app.modules.production.services.roles import (
+                            CLOSED_BATCH_EDIT_REFUSAL, is_production_head,
+                        )
+                        if not await is_production_head(conn, user):
+                            raise HTTPException(status_code=403,
+                                                detail=dict(CLOSED_BATCH_EDIT_REFUSAL))
                         # A correction after close can't take the output below
                         # what was already sent on (before the updates below).
                         await _refuse_output_below_dispatched(
@@ -7101,12 +7095,12 @@ async def record_output_v2(
                         # Audit: append a marker to the batch row's notes
                         # so a future reviewer can see this batch was
                         # edited post-close.  Stamped once per save.
-                        audit_actor = user.full_name or user.phone or "admin"
+                        audit_actor = user.full_name or user.phone or "production head"
                         await conn.execute(
                             """
                             UPDATE job_card_batch_v2
                                SET notes = COALESCE(notes || E'\n', '')
-                                         || '[admin_override] saved by '
+                                         || '[edited after close] saved by '
                                          || $2 || ' at '
                                          || to_char(NOW() AT TIME ZONE 'Asia/Kolkata',
                                                     'YYYY-MM-DD HH24:MI:SS')
@@ -7119,7 +7113,7 @@ async def record_output_v2(
                         # close_batch wrote fg_actual_kg / fg_actual_units /
                         # process_loss_kg on the underlying job_card_phase_v2
                         # row when the batch was closed. Without this UPDATE,
-                        # an admin_override save would INSERT a fresh
+                        # an edit-after-close save would INSERT a fresh
                         # job_card_output_v2 row with the corrected values
                         # but the form would re-open showing the OLD
                         # batch-table values — making the save look like a
@@ -7142,6 +7136,21 @@ async def record_output_v2(
                             body.output_qty_kg, body.output_qty_units,
                             body.process_loss_kg,
                         )
+                        # The giveaway too, when the screen sent one. Since
+                        # 21 Dec 2026 the loss it sends already includes the
+                        # giveaway and it sends 0 here; without this the old
+                        # figure stayed on the batch row and was counted a
+                        # second time. A save that does not mention the field
+                        # (it defaults to 0) leaves the row alone.
+                        if "extra_give_away_qty" in body.model_fields_set:
+                            await conn.execute(
+                                """
+                                UPDATE job_card_batch_v2
+                                   SET extra_give_away_qty = $2
+                                 WHERE batch_id = $1
+                                """,
+                                resolved_batch_id, body.extra_give_away_qty,
+                            )
                     else:
                         raise HTTPException(
                             status_code=409,
@@ -7150,8 +7159,8 @@ async def record_output_v2(
                                 "status": row["status"],
                                 "message": "Cannot save output against a "
                                            f"batch in status '{row['status']}'."
-                                           " Admin users may pass "
-                                           "admin_override=true.",
+                                           " Only the production head can "
+                                           "edit a closed batch.",
                             },
                         )
                 else:
@@ -7328,97 +7337,64 @@ async def record_output_v2(
                 from app.modules.production.services import (
                     job_card_batch_v2 as _batch_svc,
                 )
-                # BALANCE GATE. An unbalanced batch does not complete --
-                # but the save still stands. Returning a 4xx here would
-                # roll back the whole transaction and throw away
-                # everything the operator just typed, which is a worse
-                # outcome than an open batch. So: saved, not completed,
-                # and the UI says which half happened.
-                from app.modules.production.services import balance_override as _bo
-                may_override = await _bo.can_override_balance(conn, user)
-                reason = _bo.clean_reason(body.override_reason)
-                wants_override = bool(body.allow_unbalanced and may_override)
-                override = wants_override and reason is not None
-                unbalanced = body.is_balanced is False
-                if unbalanced and not override:
+                # No balance gate (user's decision, 21 Dec 2026): the batch
+                # completes whether or not its accounting tallies. The
+                # verdict the screen worked out is stored on the batch row,
+                # and the Accounting screen shows a mismatch in colour.
+                close_res = await _batch_svc.close_batch(
+                    conn,
+                    batch_id=resolved_batch_id,
+                    job_card_id=job_card_id,
+                    # close_batch is authoritative for produced_qty_kg,
+                    # so it gets the same FG figure record_output just
+                    # wrote; its UPSERT reconciles the two.
+                    produced_qty_kg=body.output_qty_kg or 0.0,
+                    output_kind=body.output_kind,
+                    output_uom=body.uom,
+                    output_qty_units=body.output_qty_units,
+                    yield_pct=body.yield_pct,
+                    rm_consumed_kg=body.rm_consumed_kg or 0.0,
+                    extra_give_away_qty=body.extra_give_away_qty,
+                    input_qty_kg=body.input_qty_kg,
+                    process_loss_kg=body.process_loss_kg,
+                    control_sample_kg=body.control_sample_kg,
+                    is_balanced=body.is_balanced,
+                    balance_difference_qty=body.balance_difference_qty,
+                    closure_remarks=body.closure_remarks,
+                    dispatch_qty_kg=body.dispatch_qty_kg,
+                    notes=body.notes,
+                    closed_by=user.full_name or user.phone,
+                )
+                if close_res.get("error") == "accounting_stale":
+                    # Boxes changed after the accounting was saved: the
+                    # save stands, the batch stays open until it is saved
+                    # again on the boxes (fg_from_boxes.stale_accounting).
+                    # Returning a 4xx here would roll back the whole
+                    # transaction and throw away everything the operator
+                    # just typed, so: saved, not completed, and the UI says
+                    # which half happened.
                     result["completed"] = False
                     result["completion_blocked"] = {
-                        "error": "override_reason_required" if wants_override else "unbalanced",
-                        "balance_difference_qty": body.balance_difference_qty,
-                        "override_available": may_override,
-                        "message": "Output saved, but the batch was not completed: " + (
-                            "type a reason to complete it although it doesn't balance."
-                            if wants_override else
-                            f"it doesn't balance (off by {abs(body.balance_difference_qty or 0):.3f} kg). "
-                            "Correct the figures, or an admin or floor manager can "
-                            "complete it anyway with a reason."
-                        ),
+                        **close_res,
+                        "message": "Output saved, but the batch was not completed. "
+                                   + close_res.get("message", ""),
                     }
-                else:
-                    close_res = await _batch_svc.close_batch(
-                        conn,
-                        batch_id=resolved_batch_id,
-                        job_card_id=job_card_id,
-                        # close_batch is authoritative for produced_qty_kg,
-                        # so it gets the same FG figure record_output just
-                        # wrote; its UPSERT reconciles the two.
-                        produced_qty_kg=body.output_qty_kg or 0.0,
-                        output_kind=body.output_kind,
-                        output_uom=body.uom,
-                        output_qty_units=body.output_qty_units,
-                        yield_pct=body.yield_pct,
-                        rm_consumed_kg=body.rm_consumed_kg or 0.0,
-                        extra_give_away_qty=body.extra_give_away_qty,
-                        input_qty_kg=body.input_qty_kg,
-                        process_loss_kg=body.process_loss_kg,
-                        control_sample_kg=body.control_sample_kg,
-                        is_balanced=body.is_balanced,
-                        balance_difference_qty=body.balance_difference_qty,
-                        closure_remarks=body.closure_remarks,
-                        dispatch_qty_kg=body.dispatch_qty_kg,
-                        notes=body.notes,
-                        allow_unbalanced=override,
-                        override_reason=reason,
-                        closed_by=user.full_name or user.phone,
+                elif close_res.get("error"):
+                    # A refused close must not silently look like a
+                    # successful save: raising rolls the whole thing
+                    # back, so the operator retries against a
+                    # consistent state rather than discovering later
+                    # that the batch stayed open.
+                    raise HTTPException(
+                        status_code=409 if close_res["error"] in (
+                            "batch_not_open", "batch_already_closed",
+                            "job_card_finished", "output_below_dispatched")
+                        else 400,
+                        detail=close_res,
                     )
-                    if close_res.get("error") == "batch_unbalanced":
-                        # The saved accounting doesn't balance even though the
-                        # screen thought it did. Refused before any write, so
-                        # the save stands: saved, not completed (as above).
-                        result["completed"] = False
-                        result["completion_blocked"] = {
-                            **close_res,
-                            "error": "unbalanced",
-                            "override_available": may_override,
-                            "message": "Output saved, but the batch was not completed. "
-                                       + close_res.get("message", ""),
-                        }
-                    elif close_res.get("error") == "accounting_stale":
-                        # Boxes changed after the accounting was saved: the
-                        # save stands, the batch stays open until it is saved
-                        # again on the boxes (fg_from_boxes.stale_accounting).
-                        result["completed"] = False
-                        result["completion_blocked"] = {
-                            **close_res,
-                            "message": "Output saved, but the batch was not completed. "
-                                       + close_res.get("message", ""),
-                        }
-                    elif close_res.get("error"):
-                        # A refused close must not silently look like a
-                        # successful save: raising rolls the whole thing
-                        # back, so the operator retries against a
-                        # consistent state rather than discovering later
-                        # that the batch stayed open.
-                        raise HTTPException(
-                            status_code=409 if close_res["error"] in (
-                                "batch_not_open", "batch_already_closed",
-                                "job_card_finished", "output_below_dispatched")
-                            else 400,
-                            detail=close_res,
-                        )
-                    else:
-                        result["completed"] = True
-                        result["batch_close"] = close_res
+                else:
+                    result["completed"] = True
+                    result["batch_close"] = close_res
 
     # Structured envelopes so the frontend's friendlyApiError mapper can
     # decode the code and render a sentence ("Cannot save — an output qty
@@ -7501,14 +7477,11 @@ class BatchCloseRequest(BaseModel):
     input_qty_kg:           float | None = None
     process_loss_kg:        float | None = None
     control_sample_kg:      float | None = None
+    # Stored for the Accounting screen's colour; never a reason to refuse the
+    # close (21 Dec 2026).
     is_balanced:            bool  | None = None
     balance_difference_qty: float | None = None
     closure_remarks:        str   | None = None
-    # Close the batch even though its accounting is unbalanced: admins and
-    # floor managers only, with a typed reason (enforced in the endpoint and
-    # recorded on the card).
-    allow_unbalanced:       bool         = False
-    override_reason:        str   | None = None
     # Stage 3 final: per-batch partial dispatch.  When omitted, the
     # full produced_qty_kg goes to the next JC (legacy behaviour).
     # When supplied, only `dispatch_qty_kg` flows downstream and the
@@ -7627,18 +7600,12 @@ async def batch_close_v2(
     user=Depends(require_permission("production", "job_cards", "overview", action="complete")),
 ):
     """R13: close a batch. In one txn: stamp batch row, write the output,
-    auto-dispatch to next JC, unlock downstream if it was waiting."""
+    auto-dispatch to next JC, unlock downstream if it was waiting.
+
+    A batch closes whether or not its accounting tallies (21 Dec 2026)."""
     from app.modules.production.services import job_card_batch_v2 as svc
-    from app.modules.production.services import balance_override as _bo
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
-        may_override = await _bo.can_override_balance(conn, user)
-        reason = _bo.clean_reason(body.override_reason)
-        if body.allow_unbalanced and may_override and reason is None:
-            raise HTTPException(status_code=400, detail={
-                "error": "override_reason_required",
-                "message": "Type a reason for closing this batch although it doesn't balance.",
-            })
         async with conn.transaction():
             result = await svc.close_batch(
                 conn,
@@ -7659,10 +7626,6 @@ async def batch_close_v2(
                 closure_remarks=body.closure_remarks,
                 dispatch_qty_kg=body.dispatch_qty_kg,
                 notes=body.notes,
-                # Admins and floor managers, with a reason; anyone else's
-                # allow_unbalanced is ignored.
-                allow_unbalanced=bool(body.allow_unbalanced and may_override and reason),
-                override_reason=reason,
                 closed_by=user.full_name or user.phone,
             )
             if result.get("error") in ("job_card_finished", "output_below_dispatched"):
@@ -7675,10 +7638,6 @@ async def batch_close_v2(
     if result.get("error") in ("batch_not_open", "batch_already_open",
                                 "batch_date_taken", "batch_number_taken"):
         raise HTTPException(status_code=409, detail=result)
-    if result.get("error") == "batch_unbalanced":
-        # 409 — the batch's accounting doesn't net out; the UI shows how far
-        # off and, for an admin / floor manager, offers the override.
-        raise HTTPException(status_code=409, detail={**result, "override_available": may_override})
     if result.get("error") == "accounting_stale":
         # The boxes changed after the accounting was saved (fg_from_boxes):
         # save the batch again on the boxes, then close it.
@@ -8074,23 +8033,20 @@ async def start_jc_v2(
 
 
 class CompleteJCV2Request(BaseModel):
-    """PUT /job-cards-v2/{id}/complete (R9 closure gate + R13 phase gate)
+    """PUT /job-cards-v2/{id}/complete (R13 batch gate)
 
-    Body is optional - default complete with no overrides. To force-close
-    an unbalanced JC (per R8 row 12) the caller must supply BOTH
-    force=true AND request_id pointing at the approved
-    bom_amendment_request_v2 row.
+    Body is optional. A job card completes whether or not its accounting
+    tallies (21 Dec 2026), so nothing has to be sent. force=true +
+    request_id (an approved 'unbalanced_close_override' amendment) is still
+    accepted from older callers and stamps the card as force-closed.
     """
     force:      bool       = Field(default=False)
-    # Admins and floor managers: complete even though the accounting doesn't
-    # balance, with this reason (recorded as a remark on the card).
-    override_reason: str | None = None
     request_id: int | None = Field(
         default=None,
         description=(
-            "bom_amendment_request_v2.request_id authorising an unbalanced "
-            "close. Required when force=true. Approval-status validation "
-            "lands with B11."
+            "bom_amendment_request_v2.request_id of an approved "
+            "'unbalanced_close_override' amendment. Optional; used with "
+            "force=true to stamp the card as force-closed."
         ),
     )
 
@@ -8104,18 +8060,17 @@ async def complete_jc_v2(
     user=Depends(require_permission("production", "job_cards", "overview", action="complete")),
 ):
     """Move a v2 JC from 'in_progress' to 'completed'. Refuses when:
-      * An open shift segment is still running (would skew total_time_min)
-      * Any R13 phase row is still 'open' (close the phase first)
-      * R9 balance check fails (is_balanced=false on the latest accounting
-        save) unless an R8 'unbalanced_close_override' is supplied via
-        force=true + request_id.
+      * A running shift segment couldn't be ended
+      * Any batch is still 'open' (close it first)
+
+    The accounting is not a gate (21 Dec 2026): a card whose figures don't
+    tally completes like any other; the Accounting screen shows the mismatch
+    in colour.
     """
     from app.modules.production.services.job_card_v2 import complete_job_card
-    from app.modules.production.services import balance_override as _bo
     pool = request.app.state.db_pool
     body = body or CompleteJCV2Request()
     async with pool.acquire() as conn:
-        may_override = await _bo.can_override_balance(conn, user)
         async with conn.transaction():
             result = await complete_job_card(
                 conn,
@@ -8123,24 +8078,12 @@ async def complete_jc_v2(
                 force=body.force,
                 request_id=body.request_id,
                 completed_by=user.full_name or user.phone,
-                override_allowed=may_override,
-                override_reason=body.override_reason,
             )
     if result.get("error") == "job_card_not_found":
         raise HTTPException(status_code=404, detail="Job card not found")
-    if result.get("error") == "no_accounting":
-        raise HTTPException(status_code=400, detail=result["message"])
-    if result.get("error") == "override_reason_required":
-        raise HTTPException(status_code=400, detail=result)
-    if result.get("error") == "unbalanced":
-        raise HTTPException(status_code=409, detail={**result, "override_available": may_override})
-    if result.get("error") == "accounting_save_failed":
-        # Auto-derive ran but save_accounting refused (most likely a
-        # locked JC). Surface enough detail for the operator to act.
-        raise HTTPException(status_code=400, detail=result)
     # B5 H2: invalid_status / open_shift are state conflicts -> 409.
     if result.get("error") in ("invalid_status", "open_shift",
-                                "unbalanced", "open_batch",
+                                "open_batch",
                                 "override_request_not_found",
                                 "override_request_wrong_type",
                                 "override_request_not_approved"):

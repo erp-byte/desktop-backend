@@ -930,8 +930,9 @@ async def create_record(conn, *, job_card_id: int, plan_id: int, batch_id: int,
             "batch_id": batch_id,
             "status": guard["batch"]["status"],
             "message": (
-                f"Batch {batch_id} is '{guard['batch']['status']}'. Creating an "
-                "accounting record against it needs admin_override."
+                f"Batch {batch_id} is '{guard['batch']['status']}'. Only the "
+                "production head can create an accounting record against it "
+                "(admin_override)."
             ),
         }
 
@@ -964,7 +965,8 @@ async def update_record(conn, *, job_card_id: int, plan_id: int, batch_id: int,
 
     if guard["batch"]["status"] == "cancelled" and not admin_override:
         return {"error": "batch_cancelled", "batch_id": batch_id,
-                "message": "Batch is cancelled; editing needs admin_override."}
+                "message": "Batch is cancelled; only the production head can "
+                           "edit it (admin_override)."}
 
     existing = await _fetch_output(conn, job_card_id, batch_id)
     sections = await _fetch_sections(conn, job_card_id, batch_id)
@@ -988,10 +990,10 @@ async def delete_record(conn, *, job_card_id: int, plan_id: int, batch_id: int,
     that actually exist.
 
     NOTE for the caller: with every line gone, total_input becomes 0, which puts
-    save_accounting on its absolute-tolerance branch (|diff| <= 0.05 kg). An
-    empty record therefore computes as BALANCED, and the R9 close gate would let
-    the JC close on a record that was just deleted. The endpoint layer guards
-    this by refusing to delete once the JC is past 'in_progress'.
+    save_accounting on its absolute-tolerance branch (|diff| <= 0.05 kg), so an
+    empty record computes as BALANCED. Deleting is refused once the JC is past
+    'in_progress' unless the production head asks (admin_override), so a closed
+    card isn't left with no figures.
     """
     guard = await _resolve(conn, job_card_id=job_card_id, plan_id=plan_id,
                            batch_id=batch_id)
@@ -1007,8 +1009,8 @@ async def delete_record(conn, *, job_card_id: int, plan_id: int, batch_id: int,
             "status": guard["jc"]["status"],
             "message": (
                 f"Job card is '{guard['jc']['status']}'. Deleting its accounting "
-                "record would leave a closed card with no figures; needs "
-                "admin_override."
+                "record would leave a closed card with no figures; only the "
+                "production head can (admin_override)."
             ),
         }
 

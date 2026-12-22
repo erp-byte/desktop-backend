@@ -40,3 +40,13 @@ async def holds_role_strictly(conn, user, *roles: str) -> bool:
 
 async def is_production_head(conn, user) -> bool:
     return await holds_role_strictly(conn, user, PRODUCTION_HEAD)
+
+
+# Editing a batch after it has been closed is the production head's as well
+# (user's decision, 21 Dec 2026; until then it was the admins'). The request
+# flag is still called admin_override, and the error keeps its code, so clients
+# built before the change keep working.
+CLOSED_BATCH_EDIT_REFUSAL = {
+    "error": "admin_override_forbidden",
+    "message": "Only the production head can edit a closed batch.",
+}

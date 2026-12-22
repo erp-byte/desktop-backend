@@ -67,11 +67,6 @@ class _CloseConn(_InTx):
             return {"job_card_id": UPSTREAM, "next_job_card_id": DOWNSTREAM, "output_kind": "WIP",
                     "uom": "kg", "status": "in_progress", "dispatched_to_next_kg": 0,
                     "entity": "cfpl", "output_code": None, "fg_sku_name": "Roasted Almonds 200g"}
-        if s.startswith("SELECT is_balanced, balance_difference_qty, total_input_qty FROM job_card_accounting_v2"):
-            # The balance lock now always reads the saved accounting (so an
-            # override is only recorded when it was really needed). Balanced
-            # here: these tests are about what the close unlocks.
-            return {"is_balanced": True, "balance_difference_qty": 0, "total_input_qty": 100}
         if s.startswith("SELECT COUNT(*) AS boxes"):
             return {"boxes": 0, "kg": 0}          # no boxes: FG is the typed figure
         if s.startswith("UPDATE job_card_batch_v2"):
@@ -93,7 +88,7 @@ class _CloseConn(_InTx):
 def _close(conn):
     return asyncio.run(batch_svc.close_batch(
         conn, batch_id=55, job_card_id=UPSTREAM, produced_qty_kg=149.8, rm_consumed_kg=0.0,
-        allow_unbalanced=True, closed_by="Ravi K"))
+        closed_by="Ravi K"))
 
 
 @pytest.fixture

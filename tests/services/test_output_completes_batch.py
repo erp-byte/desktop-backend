@@ -12,9 +12,9 @@ regresses, is:
   * completion runs LAST — after byproducts / balance materials / additives / QC
     are persisted. Closing is the act that states what was made, so it must not
     stamp the batch before the batch's own accounting rows exist;
-  * the balance gate SAVES BUT DOES NOT COMPLETE, rather than 4xx-ing. A refusal
-    that rolled the transaction back would throw away everything the operator
-    just typed, which is worse than an open batch;
+  * there is NO balance gate (21 Dec 2026): a batch whose figures don't tally
+    completes like any other, and nobody needs a role or a reason for it;
+  * a closed batch is edited by the production head only (it was the admins');
   * `complete_batch` defaults FALSE, so the Android client — which posts the v1
     twin of this body and has no Complete step — is untouched;
   * a close that the service refuses must NOT look like a successful save.
@@ -56,9 +56,10 @@ def _session(**over) -> dict:
 class _Conn:
     """Answers the reads the outputs handler issues before the services run."""
 
-    def __init__(self, *, open_batches=(BATCH,), floor_manager=False):
+    def __init__(self, *, open_batches=(BATCH,), batch_status="open", production_head=False):
         self.open_batches = list(open_batches)
-        self.floor_manager = floor_manager
+        self.batch_status = batch_status
+        self.production_head = production_head
         self.calls: list[tuple[str, tuple]] = []
 
     async def fetch(self, sql, *args):
@@ -77,14 +78,15 @@ class _Conn:
     async def fetchrow(self, sql, *args):
         self.calls.append((sql, args))
         if "FROM   job_card_batch_v2 WHERE batch_id" in sql:
-            return {"status": "open", "job_card_id": JC}
+            return {"status": self.batch_status, "job_card_id": JC}
         return None
 
     async def fetchval(self, sql, *args):
         self.calls.append((sql, args))
-        if "FROM auth_role" in sql:
-            # balance_override.can_override_balance: is the caller a floor manager?
-            return self.floor_manager
+        if "FROM auth_role WHERE" in sql:
+            # roles.is_production_head: does the caller hold the role, among
+            # all their roles? (Asked only to edit a closed batch.)
+            return self.production_head and "production_head" in args[1]
         return None
 
     async def execute(self, sql, *args):
@@ -267,118 +269,145 @@ def test_operator_partial_dispatch_choice_reaches_close_batch(client_with, spy):
     assert spy["close_kwargs"]["dispatch_qty_kg"] == 100.0
 
 
-# ── The balance gate ────────────────────────────────────────────────────────
-def test_unbalanced_batch_saves_but_does_not_complete(client_with, spy):
-    """A 4xx here would roll the transaction back and discard everything the
-    operator just typed. Saved, not completed, is the better failure."""
+# ── No balance gate (21 Dec 2026) ───────────────────────────────────────────
+def test_an_unbalanced_batch_completes(client_with, spy):
+    """A mismatch used to save but leave the batch open. It completes now; the
+    verdict the screen worked out is handed on so the batch row keeps it for
+    the Accounting screen's colour."""
     res = client_with(_Conn()).post(URL, json=_body(
         complete_batch=True, is_balanced=False, balance_difference_qty=-149.8))
 
     assert res.status_code == 200, res.text
     body = res.json()
-    assert body["completed"] is False
-    assert body["completion_blocked"]["error"] == "unbalanced"
-    assert body["completion_blocked"]["balance_difference_qty"] == -149.8
-    # The save itself stands...
-    assert "record_output" in spy["order"]
-    # ...and the batch is left open.
-    assert "close_batch" not in spy["order"]
+    assert body["completed"] is True
+    assert "completion_blocked" not in body
+    assert spy["order"][-1] == "close_batch"
+    kw = spy["close_kwargs"]
+    assert kw["is_balanced"] is False
+    assert kw["balance_difference_qty"] == -149.8
+    assert "allow_unbalanced" not in kw and "override_reason" not in kw
 
 
-def test_admin_can_override_an_unbalanced_completion_with_a_reason(client_with, spy):
-    res = client_with(_Conn()).post(URL, json=_body(
-        complete_batch=True, is_balanced=False, allow_unbalanced=True,
-        override_reason="Scale was recalibrated"))
+def test_nobody_needs_a_role_to_complete_a_mismatch(client_with, spy):
+    """It took an admin or a floor manager, with a reason. Anyone who may save
+    output completes it now, and no role is looked up for it."""
+    conn = _Conn()
+    res = client_with(conn, _session(is_admin=False)).post(URL, json=_body(
+        complete_batch=True, is_balanced=False, balance_difference_qty=0.42))
     assert res.status_code == 200, res.text
     assert res.json()["completed"] is True
-    assert spy["close_kwargs"]["allow_unbalanced"] is True
-    assert spy["close_kwargs"]["override_reason"] == "Scale was recalibrated"
+    assert not [c for c in conn.calls if "FROM auth_role WHERE" in c[0]]
 
 
-def test_an_override_without_a_reason_saves_but_does_not_complete(client_with, spy):
+def test_the_old_override_fields_are_ignored_not_refused(client_with, spy):
+    """A screen built before the change still sends them (even a blank reason,
+    which used to mean "saved, not completed")."""
     res = client_with(_Conn()).post(URL, json=_body(
         complete_batch=True, is_balanced=False, allow_unbalanced=True, override_reason="  "))
     assert res.status_code == 200, res.text
-    body = res.json()
-    assert body["completed"] is False
-    assert body["completion_blocked"]["error"] == "override_reason_required"
-    assert "close_batch" not in spy["order"]
-
-
-def test_a_floor_manager_can_override_with_a_reason(client_with, spy):
-    res = client_with(_Conn(floor_manager=True), _session(is_admin=False)).post(URL, json=_body(
-        complete_batch=True, is_balanced=False, allow_unbalanced=True,
-        override_reason="Recounted the boxes"))
-    assert res.status_code == 200, res.text
     assert res.json()["completed"] is True
-    assert spy["close_kwargs"]["allow_unbalanced"] is True
 
 
-def test_a_floor_manager_is_told_the_override_is_there(client_with, spy):
-    res = client_with(_Conn(floor_manager=True), _session(is_admin=False)).post(URL, json=_body(
-        complete_batch=True, is_balanced=False, balance_difference_qty=0.42))
-    blocked = res.json()["completion_blocked"]
-    assert blocked["override_available"] is True
-    assert "off by 0.420 kg" in blocked["message"]
-    assert "admin or floor manager" in blocked["message"]
-
-
-def test_server_side_balance_refusal_keeps_the_save(client_with, spy):
-    """The screen said balanced but the saved accounting doesn't. close_batch
-    refuses before writing anything, so the save stands rather than the whole
+def test_boxes_changed_since_the_save_still_keeps_the_save(client_with, spy):
+    """The one refusal that still leaves a batch open: its boxes were re-weighed
+    after the accounting was saved. The save stands rather than the whole
     request rolling back and losing what was typed."""
-    spy["close_result"] = {"error": "batch_unbalanced", "balance_difference_qty": 0.5,
-                           "allowed_difference_kg": 0.25,
-                           "message": "Batch 3 doesn't balance: it is off by 0.500 kg, "
-                                      "and 0.250 kg is allowed."}
+    spy["close_result"] = {"error": "accounting_stale",
+                           "message": "Batch 3's boxes changed after its accounting was saved."}
     res = client_with(_Conn()).post(URL, json=_body(complete_batch=True, is_balanced=True))
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["completed"] is False
-    assert body["completion_blocked"]["error"] == "unbalanced"
-    assert body["completion_blocked"]["allowed_difference_kg"] == 0.25
+    assert body["completion_blocked"]["error"] == "accounting_stale"
     assert body["completion_blocked"]["message"].startswith("Output saved, but the batch was not completed.")
     assert "record_output" in spy["order"]
 
 
-def test_a_non_admin_cannot_override_an_unbalanced_completion(client_with, spy):
-    """allow_unbalanced is admin-only, matching /batches/{id}/close. A non-admin
-    sending the flag is ignored, not obeyed."""
-    conn = _Conn()
-    res = client_with(conn, _session(is_admin=False)).post(URL, json=_body(
-        complete_batch=True, is_balanced=False, allow_unbalanced=True))
-    assert res.status_code in (200, 403), res.text
-    if res.status_code == 200:
-        assert res.json()["completed"] is False
-        assert "close_batch" not in spy["order"]
-
-
-def test_a_non_admins_override_flag_never_reaches_the_service(client_with, spy):
-    """The handler's own gate is not the only consumer of allow_unbalanced —
-    close_batch uses it to bypass ITS internal balance check too. So the flag
-    must be downgraded on the way in, not merely ignored by the gate.
-
-    This case deliberately sends is_balanced=True so the gate PASSES and
-    execution actually reaches the service call; the previous non-admin test
-    is blocked at the gate and so never exercises this line at all.
-    """
-    conn = _Conn()
-    res = client_with(conn, _session(is_admin=False)).post(URL, json=_body(
-        complete_batch=True, is_balanced=True, allow_unbalanced=True))
-    assert res.status_code == 200, res.text
-    assert res.json()["completed"] is True
-    assert spy["close_kwargs"]["allow_unbalanced"] is False, (
-        "a non-admin's allow_unbalanced must be downgraded before close_batch "
-        "sees it, or the service bypasses its own balance check")
-
-
 def test_unknown_balance_state_still_completes(client_with, spy):
-    """is_balanced omitted means "the client did not compute it" — only an
-    explicit False is a refusal. Otherwise every legacy caller that never sent
-    the field would silently stop being able to complete."""
+    """is_balanced omitted means "the client did not compute it" (every legacy
+    caller that never sent the field)."""
     res = client_with(_Conn()).post(URL, json=_body(complete_batch=True))
     assert res.status_code == 200, res.text
     assert res.json()["completed"] is True
+
+
+# ── Editing a closed batch: the production head (21 Dec 2026) ───────────────
+@pytest.fixture
+def no_box_checks(monkeypatch):
+    """The boxes and sent-on checks have their own tests."""
+    from app.modules.production import router as PR
+
+    async def _none(*a, **kw):
+        return None
+
+    monkeypatch.setattr(PR, "_fg_from_boxes_into", _none)
+    monkeypatch.setattr(PR, "_refuse_output_below_dispatched", _none)
+
+
+def _edit_closed(**over) -> dict:
+    return _body(batch_id=BATCH, admin_override=True, **over)
+
+
+def test_an_admin_without_the_role_cannot_edit_a_closed_batch(client_with, spy, no_box_checks):
+    """It was the admins'. An admin now needs the production_head role like
+    anyone else, and is told who can."""
+    conn = _Conn(batch_status="closed", production_head=False)
+    res = client_with(conn).post(URL, json=_edit_closed())       # SESSION is an admin
+    assert res.status_code == 403, res.text
+    body = res.json()
+    assert body["error"] == "admin_override_forbidden"
+    assert body["message"] == "Only the production head can edit a closed batch."
+    assert spy["order"] == []
+    assert not [c for c in conn.calls if c[0].lstrip().startswith(("UPDATE", "INSERT"))]
+
+
+def test_the_production_head_edits_a_closed_batch(client_with, spy, no_box_checks):
+    conn = _Conn(batch_status="closed", production_head=True)
+    session = _session(is_admin=False, role_name="production_head", role_ids=[9],
+                       full_name="Prakash Head")
+    res = client_with(conn, session).post(URL, json=_edit_closed(process_loss_kg=0.2))
+    assert res.status_code == 200, res.text
+    assert "record_output" in spy["order"]
+    # The role was looked up among ALL the caller's roles, by name.
+    (lookup,) = [c for c in conn.calls if "FROM auth_role WHERE" in c[0]]
+    assert lookup[1] == ([9], ["production_head"])
+    # The batch row is marked as edited after its close, under their name...
+    (audit,) = [c for c in conn.calls if "[edited after close]" in c[0]]
+    assert audit[1] == (BATCH, "Prakash Head")
+    # ...and its snapshot follows the corrected figures.
+    (snap,) = [c for c in conn.calls if "SET fg_actual_kg" in c[0]]
+    assert snap[1] == (BATCH, 149.8, None, 0.2)
+    # A save that says nothing about the giveaway leaves the stored one alone.
+    assert not [c for c in conn.calls if "SET extra_give_away_qty" in c[0]]
+
+
+def test_a_closed_batch_edit_replaces_the_stored_giveaway_when_sent(client_with, spy, no_box_checks):
+    """The screen now sends one loss figure that already includes the giveaway,
+    and 0 for the giveaway. The old giveaway must not stay on the batch row, or
+    it is counted a second time next to the new loss."""
+    conn = _Conn(batch_status="closed", production_head=True)
+    res = client_with(conn, _session(role_ids=[9])).post(
+        URL, json=_edit_closed(process_loss_kg=3.4, extra_give_away_qty=0))
+    assert res.status_code == 200, res.text
+    (ega,) = [c for c in conn.calls if "SET extra_give_away_qty" in c[0]]
+    assert ega[1] == (BATCH, 0.0)
+
+
+def test_an_admin_who_also_holds_the_role_edits_a_closed_batch(client_with, spy, no_box_checks):
+    conn = _Conn(batch_status="closed", production_head=True)
+    res = client_with(conn, _session(role_ids=[1, 9])).post(URL, json=_edit_closed())
+    assert res.status_code == 200, res.text
+    assert "record_output" in spy["order"]
+
+
+def test_a_closed_batch_without_the_flag_says_who_can_edit_it(client_with, spy, no_box_checks):
+    conn = _Conn(batch_status="closed", production_head=True)
+    res = client_with(conn).post(URL, json=_body(batch_id=BATCH))
+    assert res.status_code == 409, res.text
+    body = res.json()
+    assert body["error"] == "batch_not_open"
+    assert "Only the production head can edit a closed batch" in body["message"]
+    assert spy["order"] == []
 
 
 # ── A refused close must not read as a successful save ──────────────────────
