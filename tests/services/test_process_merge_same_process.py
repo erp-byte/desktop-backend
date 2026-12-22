@@ -90,11 +90,14 @@ async def test_a_different_process_or_floor_is_its_own_group():
 
 
 @pytest.mark.asyncio
-async def test_packaging_only_lines_are_not_suggested():
-    conn = _conn(_line(1, process="Packaging"), _line(2, process="Packing"))
-    out = await validate_process_merge(conn, [901, 902], by="process")
+async def test_lines_that_start_with_packing_are_not_suggested():
+    """Packing is each product's own card: a line whose first process packs
+    ("Packaging", "Sorting + Packing") has nothing before it to share."""
+    conn = _conn(_line(1, process="Packaging"), _line(2, process="Packing"),
+                 _line(3, process="Sorting + Packing"), _line(4, process="Sorting + Packing"))
+    out = await validate_process_merge(conn, [901, 902, 903, 904], by="process")
     assert out["groups"] == []
-    assert all("packaging" in i["reason"] for i in out["ineligible"])
+    assert all("packing" in i["reason"] for i in out["ineligible"])
 
 
 @pytest.mark.asyncio
@@ -167,12 +170,12 @@ class _Pool:
         return _Acq()
 
 
-def _merge(conn):
+def _merge(conn, steps=("Sorting",), pkg_process="Packaging"):
     body = R.ProcessMergeCreateRequest(
         plan_line_ids=[1, 2],
-        wip_steps=[R.ProcessMergeStepIn(process="Sorting", floor="Lower Basement")],
-        per_member=[R.ProcessMergeMemberIn(plan_line_id=1, pkg_floor="Lower Basement"),
-                    R.ProcessMergeMemberIn(plan_line_id=2, pkg_floor="Lower Basement")],
+        wip_steps=[R.ProcessMergeStepIn(process=p, floor="Lower Basement") for p in steps],
+        per_member=[R.ProcessMergeMemberIn(plan_line_id=1, pkg_floor="Lower Basement", pkg_process=pkg_process),
+                    R.ProcessMergeMemberIn(plan_line_id=2, pkg_floor="Lower Basement", pkg_process=pkg_process)],
     )
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=_Pool(conn))))
     return R.create_merged_process_run_v2(request, body, BackgroundTasks(), user=USER)
@@ -203,3 +206,28 @@ async def test_merge_is_refused_when_a_member_has_no_rm_at_all():
         await _merge(conn)
     assert exc.value.detail["error"] == "no_common_rm"
     assert conn.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps", [("Roasting", "Sorting + Packing"), ("Packaging",), ("Roasting", "Flow Wrap")])
+async def test_a_packing_step_cannot_be_a_shared_step(steps):
+    """Plan 49417334 (21 Dec 2026): "Sorting + Packing" went in as a shared step, so
+    the run got that card AND a "Packaging" card per product. Packing is the
+    product's own card, named by pkg_process; nothing is written."""
+    conn = _MergeConn([_member(1, rm="sunflower seeds"), _member(2, rm="sunflower seeds")])
+    with pytest.raises(HTTPException) as exc:
+        await _merge(conn, steps=steps)
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "packing_in_shared_steps"
+    assert "packing step" in exc.value.detail["message"]
+    assert conn.writes == []
+
+
+@pytest.mark.asyncio
+async def test_the_products_own_packing_process_is_its_one_packing_card():
+    """Shared Roasting, each product packed as "Sorting + Packing": accepted."""
+    conn = _MergeConn([_member(1, rm="sunflower seeds", process="roasting"),
+                       _member(2, rm="sunflower seeds", process="roasting")])
+    with pytest.raises(_ReachedWrite):
+        await _merge(conn, steps=("Roasting",), pkg_process="Sorting + Packing")
+

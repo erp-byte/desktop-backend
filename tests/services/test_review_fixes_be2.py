@@ -432,6 +432,12 @@ def test_the_config_without_requisitions_and_with_no_cards(no_canon):
     assert cfg["exists"] is False and cfg["pkg_floor"] == "F2"
     assert cfg["wip_steps"] == [{"process": "Roasting", "floor": "F1", "sfg_output": None,
                                  "job_card_id": None, "started": False}]
+    assert cfg["pkg_process"] == "Packing"
+    # A one-step route is ONE job card: the step itself, with nothing added after
+    # it. It used to come back as that step plus a "Packaging" card nobody picked.
+    conn = NoReqConfig([], steps=[{"step_order": 1, "process_name": "Sorting", "floor": "F1"}])
+    cfg = asyncio.run(jcv2.get_line_job_card_config(conn, 70))
+    assert cfg["wip_steps"] == [] and cfg["pkg_process"] == "Sorting" and cfg["pkg_floor"] == "F1"
 
 
 # ── the new SQL is valid PostgreSQL ────────────────────────────────────────

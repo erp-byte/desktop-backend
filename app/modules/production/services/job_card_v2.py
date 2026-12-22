@@ -1532,6 +1532,17 @@ async def create_merged_process_run(
                 if not (s.get("floor") or "").strip()]
     if no_floor:
         return {"error": "missing_floor", "message": f"Pick a floor for {', '.join(no_floor)}."}
+    # Packing is each product's own card (per_member.pkg_process), never a shared
+    # step: a shared "Sorting + Packing" card followed by a "Packaging" card per
+    # product is the same packing asked for twice (plan 49417334, 21 Dec 2026).
+    from app.modules.production.services.process_rules import is_packing_process
+    packing = [(s.get("process") or "").strip() for s in wip_steps
+               if is_packing_process(s.get("process"))]
+    if packing:
+        return {"error": "packing_in_shared_steps",
+                "message": (f"{', '.join(packing)} is a packing step. Packing is done on each product's own "
+                            "job card: take it out of the shared steps and set it as the product's "
+                            "packing process.")}
     pm_by_line: dict[int, dict] = {}
     for m in (per_member or []):
         try:
@@ -2002,9 +2013,14 @@ async def get_line_job_card_config(conn, plan_line_id: int) -> dict:
             if len(steps) >= 2:
                 wip_src, pkg_floor = steps[:-1], steps[-1]["floor"]
                 pkg_process = steps[-1]["process_name"]
-            else:  # single-step route: use it as the lone WIP, reuse its floor for packaging
-                wip_src, pkg_floor = steps, steps[0]["floor"]
-                pkg_process = "Packaging"
+            else:
+                # A one-step route is ONE job card: that step, alone (the terminal
+                # with no WIP before it, which create_job_cards_for_line makes as
+                # a single RM->FG card). It used to come back as the step PLUS a
+                # "Packaging" card nobody had picked (decided 22 Dec 2026: only
+                # the processes the person selected get a job card).
+                wip_src, pkg_floor = [], steps[0]["floor"]
+                pkg_process = steps[0]["process_name"]
             out["wip_steps"] = [
                 {"process": s["process_name"], "floor": s["floor"],
                  "sfg_output": None, "job_card_id": None, "started": False}

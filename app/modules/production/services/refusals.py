@@ -31,6 +31,8 @@ CONFLICT = frozenset({
     # material_check.shortage_refusal: a job card is not created while its
     # material is short in Stock Take.
     "material_short",
+    # create_merged_process_run: a packing step among the shared steps.
+    "packing_in_shared_steps",
 })
 # services/chain_floors: a floor the user may not put work on or take it off.
 FORBIDDEN = frozenset({"floor_not_allowed"})

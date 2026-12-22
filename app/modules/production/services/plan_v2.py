@@ -26,6 +26,7 @@ from decimal import Decimal
 
 from app.core.helpers import insert_with_pk_retry, new_short_time_id  # noqa: F401
 from app.core.warehouse_scope import WAREHOUSE_NORM_ANY_SQL, WAREHOUSE_NORM_SQL
+from app.modules.production.services import process_rules
 from app.modules.production.services import job_card_v2, so_reservation
 from app.modules.production.services.job_card_v2 import (
     _resolve_sfg_seam_code,
@@ -936,10 +937,11 @@ async def validate_process_merge(conn, plan_ids: list[int], by: str = "rm") -> d
         if by == "process" and not (r.get("process1") or "").strip():
             ineligible.append({**base, "reason": "First step has no process"})
             continue
-        if by == "process" and (r.get("process1") or "").strip().lower() in ("packaging", "packing"):
+        if by == "process" and process_rules.is_packing_process(r.get("process1")):
             # A merged run is one shared process card feeding each product's own
-            # packaging card; a line that is packaging only has nothing to share.
-            ineligible.append({**base, "reason": "Its only process is packaging, which stays per product"})
+            # packing card; a line that STARTS with packing ("Packaging", "Sorting
+            # + Packing") has nothing before it to share.
+            ineligible.append({**base, "reason": "Its first process is packing, which stays per product"})
             continue
         rm_set = [a for a in r["rm_fingerprint"].split(" | ") if a]
         eligible.append((base, r["factory"], r["entity"], r["floor1"], rm_set,
