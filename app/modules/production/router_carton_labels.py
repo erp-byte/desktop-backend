@@ -69,6 +69,14 @@ async def _master_installed():
                        "152_carton_label_more_formats.sql (all safe to re-run).",
         }) from None
     except asyncpg.CheckViolationError as e:
+        # The MRP became optional on 22 Dec 2026; a database still carrying
+        # 143's check refuses a DMart-brand row without one until 162 is run.
+        if getattr(e, "constraint_name", None) == "ck_carton_label_mrp_brand":
+            raise HTTPException(503, detail={
+                "error": "master_not_installed",
+                "message": "This database still needs an MRP on a DMart-brand label — run "
+                           "162_carton_label_mrp_optional.sql (safe to re-run), then save again.",
+            }) from None
         # A row for a customer or layout this database's CHECKs do not name
         # yet: Apollo needs migration 151, the label files of 20 Dec 2026 need 152.
         if getattr(e, "constraint_name", None) not in ("ck_carton_label_customer", "ck_carton_label_format"):

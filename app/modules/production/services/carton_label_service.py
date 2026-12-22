@@ -66,6 +66,10 @@ Rows under the customer 'candor' are not tied to a customer: a job card whose
 customer has no row for its article prints the article's 'candor' row (own
 label, bulk).
 
+The MRP is optional on every layout (migration 162, 22 Dec 2026). The two that
+print it (dmart_brand, trent_mrp) used to refuse a row without one; such a row
+now saves and its sticker leaves the MRP line off.
+
 The service is HTTP-agnostic: functions return plain dicts, and a refusal is
 {"error": code, "message": ..., "details": ...} for the router to map.
 """
@@ -180,7 +184,7 @@ _MARKETER = (("marketer_name", "who it is marketed by"), ("marketer_address", "t
              ("marketer_fssai", "the marketer's FSSAI licence no."))
 _EAN = (("ean_code", "the EAN-13"),)
 FORMAT_NEEDS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
-    "trent_mrp": ("A Trent MRP label", (("article_no", "Trent's article no."), ("mrp", "the MRP per packet"),
+    "trent_mrp": ("A Trent MRP label", (("article_no", "Trent's article no."),
                                         *_EAN, *_PACKER, *_MARKETER)),
     "trent_loose": ("A Trent loose label", (("article_no", "Trent's article no."), *_EAN, *_PACKER)),
     "copack": ("A co-packed carton label", (*_EAN, *_PACKER, *_MARKETER)),
@@ -362,11 +366,12 @@ def _check_row(r: dict, customer_key: str) -> dict | None:
     months = r.get("shelf_life_months")
     if months is None or not 1 <= int(months) <= 60:
         return _err("invalid_number", "shelf_life_months must be 1 to 60", field="shelf_life_months")
+    # The MRP is optional on every layout (22 Dec 2026; DMart-brand and Trent
+    # MRP rows used to need one). A row without it saves, and its sticker
+    # prints without the MRP line. A figure that is given must still be > 0.
     mrp = r.get("mrp")
     if mrp is not None and Decimal(str(mrp)) <= 0:
         return _err("invalid_number", "mrp must be more than 0", field="mrp")
-    if r["label_format"] == "dmart_brand" and mrp is None:
-        return _err("mrp_required", "A DMart-brand sticker prints the MRP, so it needs one", field="mrp")
     ean = r.get("ean_code")
     if ean is not None and not ean13_valid(ean):
         return _err("invalid_ean", "EAN must be 13 digits with a correct check digit", field="ean_code")

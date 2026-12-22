@@ -290,11 +290,41 @@ def test_create_writes_a_normalised_row_with_the_actor_from_the_token(client_wit
     assert row["mrp"] == Decimal("199")
 
 
-def test_create_refuses_a_dmart_brand_row_without_mrp(client_with):
-    conn = Conn()
+def test_create_saves_a_dmart_brand_row_without_mrp(client_with):
+    """The MRP is optional on every layout (22 Dec 2026, migration 162): the row
+    saves with no MRP, and its sticker prints without the MRP line."""
+    conn = Conn(existing=None)
     res = client_with(conn).post(BASE, json={**NEW_BRAND, "mrp": None})
+    assert res.status_code == 201, res.text
+    (sql, args), = conn.sql_of("INSERT INTO carton_label_master")
+    cols = re.search(r"\(([^)]*)\) VALUES", sql).group(1).split(", ")
+    row = dict(zip(cols, args))
+    assert row["label_format"] == "dmart_brand" and row["mrp"] is None
+
+
+def test_a_dmart_brand_save_without_mrp_before_migration_162_says_so_instead_of_500(client_with):
+    """A database still carrying 143's check refuses the row; the answer names
+    the migration to run."""
+    import asyncpg
+
+    class Old(Conn):
+        async def fetchrow(self, sql, *args):
+            if sql.startswith("INSERT INTO carton_label_master"):
+                e = asyncpg.CheckViolationError("new row violates check constraint")
+                e.constraint_name = "ck_carton_label_mrp_brand"
+                raise e
+            return await super().fetchrow(sql, *args)
+
+    res = client_with(Old(existing=None)).post(BASE, json={**NEW_BRAND, "mrp": None})
+    assert res.status_code == 503
+    assert res.json()["error"] == "master_not_installed" and "162" in res.json()["message"]
+
+
+def test_an_mrp_that_is_given_must_still_be_more_than_0(client_with):
+    conn = Conn(existing=None)
+    res = client_with(conn).post(BASE, json={**NEW_BRAND, "mrp": 0})
     assert res.status_code == 400
-    assert res.json()["error"] == "mrp_required"
+    assert res.json()["error"] == "invalid_number" and res.json()["details"]["field"] == "mrp"
     assert conn.sql_of("INSERT") == []
 
 
@@ -338,12 +368,13 @@ def test_patch_sets_only_the_fields_sent(client_with):
     assert res.json()["label"]["mrp"] == 160.0
 
 
-def test_patch_cannot_clear_the_mrp_of_a_dmart_brand_row(client_with):
+def test_patch_can_clear_the_mrp_of_a_dmart_brand_row(client_with):
     conn = Conn(current=PUMPKIN)
     res = client_with(conn).patch(f"{BASE}/3", json={"mrp": None})
-    assert res.status_code == 400
-    assert res.json()["error"] == "mrp_required"
-    assert conn.sql_of("UPDATE carton_label_master") == []
+    assert res.status_code == 200, res.text
+    (sql, args), = conn.sql_of("UPDATE carton_label_master")
+    assert "mrp = $2" in sql
+    assert args[:2] == (3, None)
 
 
 def test_patch_can_retire_a_row(client_with):
@@ -384,7 +415,8 @@ def test_migration_seeds_the_16_bartender_articles():
     for name, fmt, _label, pack, packets, mrp, months, _rest in rows:
         assert months in ("6", "9")
         if fmt == "dmart_brand":
-            assert mrp != "NULL", f"{name}: a DMart-brand row needs an MRP"
+            # 143 still has ck_carton_label_mrp_brand when it seeds (162 drops it).
+            assert mrp != "NULL", f"{name}: migration 143 cannot seed a DMart-brand row without an MRP"
             assert packets == "50"
 
 
@@ -932,13 +964,35 @@ def test_create_a_trent_mrp_row_keeps_the_article_no_and_blocks(client_with):
     assert row["mrp"] == Decimal("155") and row["packets_per_carton"] == 150
 
 
-@pytest.mark.parametrize("missing", ["article_no", "mrp", "ean_code", "packer_name", "packer_fssai",
+@pytest.mark.parametrize("missing", ["article_no", "ean_code", "packer_name", "packer_fssai",
                                      "marketer_name", "marketer_address"])
 def test_a_trent_mrp_row_needs_what_it_prints(client_with, missing):
     res = client_with(Conn()).post(f"{BASE}?customer_key=trent", json={**FABSTA, missing: None})
     assert res.status_code == 400
-    assert res.json()["error"] in ("missing_field", "mrp_required")
+    assert res.json()["error"] == "missing_field"
     assert res.json()["details"]["field"] == missing
+
+
+def test_a_trent_mrp_row_saves_without_an_mrp(client_with):
+    """Optional since 22 Dec 2026, like on the DMart-brand layout."""
+    conn = Conn(existing=None)
+    res = client_with(conn).post(f"{BASE}?customer_key=trent", json={**FABSTA, "mrp": None})
+    assert res.status_code == 201, res.text
+    (sql, args), = conn.sql_of("INSERT INTO carton_label_master")
+    row = dict(zip(re.search(r"\(([^)]*)\) VALUES", sql).group(1).split(", "), args))
+    assert row["label_format"] == "trent_mrp" and row["mrp"] is None
+
+
+@pytest.mark.parametrize("fmt", svc.LABEL_FORMATS)
+def test_no_layout_asks_for_an_mrp(fmt):
+    assert "mrp" not in [k for k, _ in svc.FORMAT_NEEDS.get(fmt, ("", ()))[1]]
+
+
+def test_migration_162_only_drops_the_mrp_check():
+    sql = (MIGRATION.parent / "162_carton_label_mrp_optional.sql").read_text(encoding="utf-8")
+    body = re.sub(r"\s+", " ", "\n".join(
+        l for l in sql.splitlines() if not l.strip().startswith("--"))).strip()
+    assert body == "ALTER TABLE carton_label_master DROP CONSTRAINT IF EXISTS ck_carton_label_mrp_brand;"
 
 
 def test_a_trent_loose_row_needs_no_mrp_or_marketer_and_keeps_ingredients(client_with):
