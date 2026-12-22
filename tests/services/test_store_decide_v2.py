@@ -308,12 +308,25 @@ def test_the_floor_requisition_permission_is_still_needed():
 
 
 def test_a_requisition_outside_the_callers_places_is_refused():
+    # Store (who may issue) is limited by warehouse only, every floor of it (22 Dec 2026),
+    # so "outside" is another warehouse.
     conn = _Conn(reqs=[_req()])
     with pytest.raises(HTTPException) as e:
         run(sc.decide_allocation(conn, [{"requisition_id": REQ, "decision": "approved"}],
-                                 "x", "cfpl", user=_user(allowed_floors=["Packing"])))
-    assert e.value.status_code == 403
+                                 "x", "cfpl", user=_user(allowed_warehouses=["W202"], allowed_floors=["Store"])))
+    assert e.value.status_code == 403 and e.value.detail["error"] == "warehouse_not_allowed"
     assert conn.writes == []
+
+
+def test_store_approves_a_requisition_from_another_floor_of_its_warehouse(monkeypatch):
+    async def _no_event(*a, **k):
+        return None
+    monkeypatch.setattr(sc.events, "store_alert_created", _no_event)
+    conn = _Conn(reqs=[_req()])        # A185 · Production
+    out = run(sc.decide_allocation(conn, [{"requisition_id": REQ, "decision": "rejected",
+                                           "rejection_reason": "No stock"}],
+                                   "x", "cfpl", user=_user(allowed_warehouses=["A185"], allowed_floors=["A185 Stores"])))
+    assert out["requisitions"][0]["requisition"]["status"] == "cancelled"
 
 
 def test_v1_and_v2_decisions_in_one_request(monkeypatch):

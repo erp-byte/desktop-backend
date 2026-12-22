@@ -106,7 +106,12 @@ def test_a_store_user_for_another_place_changes_nothing(replies):
     conn = _Conn(users=[{**KAUSHAL, "allowed_warehouses": ["A185"]}])
     res = _tap(conn, "floor_req:accept:87654321")
     assert res["reason"] == "place_not_allowed" and conn.writes == []
-    assert "not assigned to W202 · First Floor" in replies[0][1]
+    assert "not assigned to W202," in replies[0][1]
+
+
+def test_a_store_user_granted_only_the_store_floor_may_answer(replies):
+    conn = _Conn(users=[{**KAUSHAL, "allowed_warehouses": ["W202"], "allowed_floors": ["Store"]}])
+    assert _tap(conn, "floor_req:accept:87654321")["ok"] is True
 
 
 def test_the_phone_must_match_after_normalising(replies):

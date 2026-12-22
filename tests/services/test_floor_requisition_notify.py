@@ -43,6 +43,16 @@ def test_covers_place_matches_place_scope(warehouses, floors, expected):
     assert N.covers_place(warehouses, floors, "W202", "First Floor") is expected
 
 
+@pytest.mark.parametrize("warehouses, floors, expected", [
+    (["W202"], ["Store"], True),                          # the store's own floor only: still W202's store
+    (["W-202"], None, True),
+    (None, ["Store"], True),                              # no warehouse limit
+    (["A185"], ["A185 Stores"], False),                   # other plant
+])
+def test_covers_store_matches_the_warehouse_only(warehouses, floors, expected):
+    assert N.covers_store(_user(1, "S", warehouses=warehouses, floors=floors), "W202") is expected
+
+
 class _Conn:
     def __init__(self, users=(), cards=(), boom=False):
         self.users, self.cards, self.boom, self.calls = list(users), list(cards), boom, []
@@ -86,7 +96,9 @@ def test_recipients_are_store_heads_covering_the_place_once_each():
     ])
     holders = asyncio.run(N.store_role_holders(conn))
     assert [h["name"] for h in holders] == ["Kaushal Patil", "A185 Store", "Terrace Store", "Everywhere"]
-    assert [p["name"] for p in N.covering(holders, "W202", "First Floor")] == ["Kaushal Patil", "Everywhere"]
+    # Store serves every floor of its warehouses (22 Dec 2026): the W202 store user granted
+    # only another floor is told too; the A185-only one is not.
+    assert [p["name"] for p in N.store_users_for(holders, "W202")] == ["Kaushal Patil", "Terrace Store", "Everywhere"]
     sql, args = conn.calls[0]
     assert args == (["store_head"],)
 

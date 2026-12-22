@@ -21,6 +21,14 @@ card does not have.
 Every write must run inside the caller's transaction. Refusals are raised as
 RequisitionError (the router turns them into HTTP errors); a place outside the
 caller's grants raises place_scope's HTTPException directly.
+
+STORES SEE THE WHOLE FACTORY (22 Dec 2026). A store user's floor grant is the
+store's own floor ('Store', 'A185 Stores'…), never the floors that ask it for
+material, so the floor limit would hide every request from them. A caller who may
+ISSUE (production.floor_requisitions.issue; store_head) is therefore limited by
+warehouse only when listing, issuing, cancelling and handling boxes
+(serves_every_floor). Everyone else, and the floor's own Receive, keep the
+warehouse + floor rule.
 """
 from __future__ import annotations
 
@@ -439,12 +447,27 @@ async def _reduce_stock_on_issue(conn, user, req: dict[str, Any]) -> dict[str, A
             "overdrawn": bool(res["overdrawn"])}
 
 
-async def _load(conn, user, requisition_id: int):
+async def serves_every_floor(conn, user) -> bool:
+    """Whether the caller is store: may issue requisitions, so is limited by
+    warehouse only (see the module docstring). Asked only when it changes
+    something, i.e. the caller has a floor grant."""
+    if not place_scope.granted(user)[1]:
+        return False
+    from app.modules.auth.services.permission_service import check_permission
+    role_ids = getattr(user, "role_ids", None) or [getattr(user, "role_id", None)]
+    return await check_permission(conn, role_ids, bool(getattr(user, "is_admin", False)),
+                                  "production", "floor_requisitions", None, "issue")
+
+
+async def _load(conn, user, requisition_id: int, *, as_store: bool = False):
+    """The request, refused (403) outside the caller's places. as_store: a store
+    action (issue, cancel, boxes), where a store user's place is the whole warehouse."""
     row = await conn.fetchrow(f"SELECT {COLS} FROM floor_requisition WHERE requisition_id = $1",
                               requisition_id)
     if not row:
         raise _not_found(requisition_id)
-    place_scope.assert_place_allowed(user, row["warehouse"], row["floor"])
+    any_floor = as_store and await serves_every_floor(conn, user)
+    place_scope.assert_place_allowed(user, row["warehouse"], row["floor"], any_floor=any_floor)
     return row
 
 
@@ -469,7 +492,7 @@ async def _transition(conn, requisition_id: int, from_status: str, set_sql: str,
 
 async def issue_requisition(conn, user, requisition_id: int, *, issued_qty: Any,
                             issue_note: Optional[str]) -> dict[str, Any]:
-    row = await _load(conn, user, requisition_id)
+    row = await _load(conn, user, requisition_id, as_store=True)
     qty = _qty_or_refuse(issued_qty, row["requested_unit"])
     issued = await _transition(
         conn, requisition_id, "raised",
@@ -499,7 +522,7 @@ async def receive_requisition(conn, user, requisition_id: int) -> dict[str, Any]
 
 async def cancel_requisition(conn, user, requisition_id: int, *,
                              reason: Optional[str]) -> dict[str, Any]:
-    await _load(conn, user, requisition_id)
+    await _load(conn, user, requisition_id, as_store=True)
     why = _clean(reason)
     if not why:
         raise RequisitionError(400, "reason_required", "Give a reason for cancelling.",
@@ -519,7 +542,8 @@ async def list_requisitions(conn, user, *, status: Optional[str] = None,
                             job_card_id: Optional[int] = None, search: Optional[str] = None,
                             plan_ids: Optional[list[int]] = None,
                             page: int = 1, page_size: int = 100) -> dict[str, Any]:
-    """Newest raised first, only inside the caller's granted places.
+    """Newest raised first, only inside the caller's granted places (for store,
+    its granted warehouses, every floor).
 
     plan_ids: the requests raised for those process orders' lines (whether or not
     they have since been given a job card). Not limited to the caller's Stock
@@ -537,6 +561,8 @@ async def list_requisitions(conn, user, *, status: Optional[str] = None,
     if wanted_plans:
         add("plan_id = ANY({}::bigint[])", wanted_plans)
     else:
+        if granted_f and await serves_every_floor(conn, user):
+            granted_f = []      # store: every floor of its warehouses
         if granted_w:
             add("warehouse = ANY({})", granted_w)
         if granted_f:

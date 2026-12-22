@@ -378,6 +378,26 @@ def test_scan_outside_the_callers_place_is_403(monkeypatch):
     assert e.value.status_code == 403
 
 
+def _serves_every_floor(answer):
+    async def fake(conn, user):
+        return answer
+    return fake
+
+
+def test_store_handles_boxes_on_any_floor_of_its_warehouse(monkeypatch):
+    # A185's store is granted only its own floor; the request is the Mezzanine's (22 Dec 2026).
+    monkeypatch.setattr(svc, "serves_every_floor", _serves_every_floor(True))
+    row = run(bs._load_issued(FakeConn(), User(warehouses=["A185"], floors=["A185 Stores"]), 27385955))
+    assert row["floor"] == "Mezzanine"
+
+
+def test_boxes_on_another_floor_without_issue_permission_are_403(monkeypatch):
+    monkeypatch.setattr(svc, "serves_every_floor", _serves_every_floor(False))
+    with pytest.raises(HTTPException) as e:
+        run(bs._load_issued(FakeConn(), User(warehouses=["A185"], floors=["A185 Stores"]), 27385955))
+    assert e.value.detail["error"] == "floor_not_allowed"
+
+
 def test_a_lost_insert_race_names_where_the_box_went(monkeypatch):
     monkeypatch.setattr(bs, "identify_box", _identify(NOT_FOUND))
     conn = FakeConn(po=_po_hit(), inserted=None, dup=None, dup_after=_sent(requisition_id=11112222))

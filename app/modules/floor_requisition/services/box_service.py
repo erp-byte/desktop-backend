@@ -23,7 +23,8 @@ box_code is unique there (migration 114), so two people scanning the same box at
 once cannot both record it.
 
 Boxes change only while the request is 'issued'. Refusals are RequisitionError;
-a place outside the caller's grants is place_scope's 403 (via _load).
+a place outside the caller's grants is place_scope's 403 (via _load; for store,
+its granted warehouses, every floor).
 
 Scanning must NOT run inside a transaction: the identify step can fail a
 statement on schema drift, which would poison it (box_scan_service says the
@@ -213,8 +214,9 @@ def _ambiguous(code: str, tables: list) -> RequisitionError:
 
 async def _load_issued(conn, user, requisition_id: int, *, lock: bool = False):
     """The request, refused unless it is issued. `lock` holds the row for the
-    caller's transaction so it cannot move on mid-write."""
-    row = await _load(conn, user, requisition_id)
+    caller's transaction so it cannot move on mid-write. A store action: store sees
+    every floor of its warehouses (requisition_service.serves_every_floor)."""
+    row = await _load(conn, user, requisition_id, as_store=True)
     status = row["status"]
     if lock:
         status = await conn.fetchval(
@@ -314,7 +316,7 @@ async def list_boxes(conn, user, requisition_id: int, *, page: int = 1,
     """One page of the request's boxes, newest first, with figures for the whole
     request. `find` opens the page holding that box (`found` names it) and leaves
     the asked page when no box matches (`found` is None)."""
-    req = await _load(conn, user, requisition_id)
+    req = await _load(conn, user, requisition_id, as_store=True)
     size = min(max(int(page_size), 1), MAX_PAGE_SIZE)
     summary = await conn.fetchrow(_SUMMARY_SQL, requisition_id)
     total = int(summary["boxes"])

@@ -36,12 +36,14 @@ class _Tx:
 class FakeConn:
     def __init__(self, *, job_card=None, bom=None, indents=(), insert_error=None, open_id=None,
                  row=None, update_row=None, status=None, total=0, rows=(), job_cards=(),
-                 store_response_installed=False, store_responses=()):
+                 store_response_installed=False, store_responses=(), may_issue=False):
         self.job_card, self.bom, self.indents = job_card, bom, list(indents)
         self.insert_error, self.open_id = insert_error, open_id
         self.row, self.update_row, self.status = row, update_row, status
         self.total, self.rows, self.job_cards = total, list(rows), list(job_cards)
         self.store_response_installed, self.store_responses = store_response_installed, list(store_responses)
+        # check_permission's read of auth_role_permission: one unscoped row = may issue.
+        self.may_issue = may_issue
         self.calls: list[tuple[str, str, tuple]] = []
 
     def is_in_transaction(self):
@@ -80,6 +82,11 @@ class FakeConn:
             return self.indents
         if "store_response IS NOT NULL" in s:
             return self.store_responses
+        if "FROM auth_role_permission" in s:
+            perm = args[1:]
+            if self.may_issue and perm == ("production", "floor_requisitions", None, "issue"):
+                return [{"allowed_entities": None, "allowed_warehouses": None, "allowed_floors": None}]
+            return []
         if "FROM floor_requisition" in s:
             return self.rows
         if "FROM job_card_v2" in s:
@@ -106,9 +113,15 @@ class FakeConn:
 
 
 class User:
-    def __init__(self, full_name="Ravi K", warehouses=(), floors=()):
+    def __init__(self, full_name="Ravi K", warehouses=(), floors=(), role_ids=()):
         self.full_name, self.email, self.phone, self.user_id = full_name, "", "", 7
         self.allowed_warehouses, self.allowed_floors = list(warehouses), list(floors)
+        self.role_ids, self.is_admin = list(role_ids), False
+
+
+def _store_user():
+    """A store user as on RDS: one warehouse, and only the store's own floor."""
+    return User(full_name="Store S", warehouses=["W202"], floors=["Store"], role_ids=[5])
 
 
 def _jc(**over):
@@ -400,3 +413,72 @@ def test_list_works_before_migration_112_without_reading_the_columns():
     item = asyncio.run(svc.list_requisitions(conn, User()))["items"][0]
     assert item["store_response"] is None
     assert not [c for c in conn.calls if "store_response IS NOT NULL" in c[1]]
+
+
+# ── store sees every floor of its warehouses (22 Dec 2026) ──────────────────
+
+def _perm_reads(conn):
+    return [c for c in conn.calls if "FROM auth_role_permission" in c[1]]
+
+
+def test_store_lists_every_floor_of_its_warehouses():
+    conn = FakeConn(total=1, rows=[_row()], may_issue=True)
+    asyncio.run(svc.list_requisitions(conn, _store_user(), status="raised"))
+    count_sql, count_args = next((c[1], c[2]) for c in conn.calls if "COUNT(*)" in c[1])
+    assert "warehouse = ANY($1)" in count_sql and "floor" not in count_sql.lower().replace("floor_requisition", "")
+    assert count_args == (["W202"], "raised")
+
+
+def test_a_floor_user_who_cannot_issue_keeps_the_floor_limit():
+    conn = FakeConn(total=0, rows=[], may_issue=False)
+    asyncio.run(svc.list_requisitions(conn, User(warehouses=["W202"], floors=["First Floor"], role_ids=[3])))
+    count_sql, count_args = next((c[1], c[2]) for c in conn.calls if "COUNT(*)" in c[1])
+    assert "UPPER(floor) = ANY($2)" in count_sql and count_args == (["W202"], ["FIRST FLOOR"])
+
+
+def test_store_picking_one_floor_still_filters_to_it():
+    conn = FakeConn(total=0, rows=[], may_issue=True)
+    asyncio.run(svc.list_requisitions(conn, _store_user(), floor="first floor"))
+    count_sql, count_args = next((c[1], c[2]) for c in conn.calls if "COUNT(*)" in c[1])
+    assert count_args == (["W202"], "FIRST FLOOR") and "UPPER(floor) = $2" in count_sql
+
+
+def test_no_permission_read_for_a_caller_without_a_floor_grant():
+    conn = FakeConn(total=0, rows=[], may_issue=True)
+    asyncio.run(svc.list_requisitions(conn, User(warehouses=["W202"], role_ids=[5])))
+    assert _perm_reads(conn) == []
+
+
+def test_store_issues_a_request_raised_on_another_floor():
+    conn = FakeConn(row=_row(floor="First Floor"), may_issue=True,
+                    update_row=_row(status="issued", issued_qty=Decimal("500.000"), issued_unit="pcs"))
+    out = asyncio.run(svc.issue_requisition(conn, _store_user(), 87654321, issued_qty="500", issue_note=None))
+    assert out["status"] == "issued"
+
+
+def test_store_cancels_a_request_raised_on_another_floor():
+    conn = FakeConn(row=_row(floor="First Floor"), may_issue=True, update_row=_row(status="cancelled"))
+    asyncio.run(svc.cancel_requisition(conn, _store_user(), 87654321, reason="cannot supply"))
+    assert _update_call(conn)[2][:2] == (87654321, "raised")
+
+
+def test_store_is_still_refused_outside_its_warehouses():
+    conn = FakeConn(row=_row(warehouse="A185", floor="Roasting Area"), may_issue=True)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(svc.issue_requisition(conn, _store_user(), 87654321, issued_qty="5", issue_note=None))
+    assert exc.value.status_code == 403 and exc.value.detail["error"] == "warehouse_not_allowed"
+
+
+def test_without_issue_permission_another_floors_request_stays_403():
+    conn = FakeConn(row=_row(floor="First Floor"), may_issue=False)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(svc.cancel_requisition(conn, _store_user(), 87654321, reason="wrong article"))
+    assert exc.value.detail["error"] == "floor_not_allowed"
+
+
+def test_receive_stays_with_the_floor_even_for_store():
+    conn = FakeConn(row=_row(status="issued", floor="First Floor"), may_issue=True)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(svc.receive_requisition(conn, _store_user(), 87654321))
+    assert exc.value.detail["error"] == "floor_not_allowed"
+    assert _perm_reads(conn) == []

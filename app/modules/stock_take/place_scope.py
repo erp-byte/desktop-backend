@@ -26,8 +26,9 @@ def granted(user) -> tuple[list[str], list[str]]:
     return warehouses, floors
 
 
-def assert_place_allowed(user, warehouse: str, floor: str) -> None:
-    """Raise 403 unless the caller's grants cover this warehouse + floor."""
+def assert_place_allowed(user, warehouse: str, floor: str, *, any_floor: bool = False) -> None:
+    """Raise 403 unless the caller's grants cover this warehouse + floor.
+    any_floor: check the warehouse only (a store serving every floor of its factory)."""
     wh = _normalise_warehouse(warehouse)
     fl = (floor or "").strip()
     granted_w, granted_f = granted(user)
@@ -36,7 +37,7 @@ def assert_place_allowed(user, warehouse: str, floor: str) -> None:
             "error": "warehouse_not_allowed",
             "message": f"You are not assigned to warehouse {wh!r}.",
             "details": {"requested": wh, "allowed_warehouses": granted_w}})
-    if granted_f and fl.upper() not in granted_f:
+    if granted_f and not any_floor and fl.upper() not in granted_f:
         raise HTTPException(403, detail={
             "error": "floor_not_allowed",
             "message": f"You are not assigned to floor {fl!r}.",

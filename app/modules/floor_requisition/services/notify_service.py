@@ -8,9 +8,11 @@ who holds the ``store_head`` role and could sign in and open it is told about it
   * store_head is among the user's EFFECTIVE roles, resolved like
     auth_service._effective_roles: auth_user_role is the source of truth, and the
     primary auth_user.role_id counts only for a user with no auth_user_role rows;
-  * their granted places cover the request's warehouse and floor, by the rule the
-    screens enforce (stock_take.place_scope): an empty allowed_warehouses /
-    allowed_floors list means no limit on that axis.
+  * their granted WAREHOUSES cover the request's warehouse (an empty
+    allowed_warehouses list means every warehouse). Not the floor: a store user's
+    floor grant is the store's own floor, and store serves every floor of its
+    factory - the rule the screens apply to store (requisition_service.
+    serves_every_floor, 22 Dec 2026).
 
 Two channels, both best-effort:
 
@@ -92,6 +94,17 @@ ACCEPT, HOLD = "accept", "hold"                         # button index 0, 1
 async def store_role_holders(conn) -> list[dict[str, Any]]:
     """Every user who can sign in with store_head among their roles, one entry each."""
     return await role_holders(conn, STORE_ROLES)
+
+
+def covers_store(holder: dict[str, Any], warehouse: str) -> bool:
+    """Whether this store user serves the warehouse: their warehouse grant only,
+    whatever floors they are granted (see the module docstring)."""
+    return covers_place(holder.get("allowed_warehouses"), None, warehouse, "")
+
+
+def store_users_for(holders: list[dict[str, Any]], warehouse: str) -> list[dict[str, Any]]:
+    """The store users serving this warehouse, every floor of it."""
+    return [h for h in holders if covers_store(h, warehouse)]
 
 
 # ── what ─────────────────────────────────────────────────────────────────────
@@ -252,7 +265,7 @@ async def notify_store_of_raise(pool, requisition: dict[str, Any]) -> dict[str, 
             holders = await store_role_holders(conn)
             cards = await requisition_service.job_cards_by_id(conn, [requisition.get("job_card_id")])
         card = cards.get(requisition.get("job_card_id"))
-        people = covering(holders, requisition.get("warehouse") or "", requisition.get("floor") or "")
+        people = store_users_for(holders, requisition.get("warehouse") or "")
         report["recipients"] = [p["name"] for p in people]
         if not holders:
             # Not a place problem: nobody can receive store notices at all (the role is
@@ -262,8 +275,8 @@ async def notify_store_of_raise(pool, requisition: dict[str, Any]) -> dict[str, 
             return report
         if not people:
             report["email"]["skipped"] = report["whatsapp"]["skipped"] = "no_store_user_for_this_place"
-            logger.info("[floor-req] #%s: %d store_head user(s), none covering %s / %s - nobody notified",
-                        rid, len(holders), requisition.get("warehouse"), requisition.get("floor"))
+            logger.info("[floor-req] #%s: %d store_head user(s), none serving %s - nobody notified",
+                        rid, len(holders), requisition.get("warehouse"))
             return report
 
         settings = _settings()

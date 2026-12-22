@@ -19,7 +19,7 @@ request's status does not change: it stays 'raised' until store issues it.
 
 Only the people who were sent the message may answer it: an active store_head
 (notify_service.store_role_holders) whose phone matches the tapping number and whose
-granted places cover the request.
+granted warehouses cover the request's (any floor: notify_service.covers_store).
 """
 from __future__ import annotations
 
@@ -107,10 +107,10 @@ async def handle_store_tap(conn, wa: str, payload: Optional[str],
             return {**result, "reason": "not_found"}
         place = f"{req['warehouse']} · {req['floor']}"
 
-        allowed = [h for h in mine if notify_service.covers_place(
-            h["allowed_warehouses"], h["allowed_floors"], req["warehouse"], req["floor"])]
+        allowed = [h for h in mine if notify_service.covers_store(h, req["warehouse"])]
         if not allowed:
-            await _reply(wa, f"You are not assigned to {place}, so your reply to request {rid} was not recorded.")
+            await _reply(wa, f"You are not assigned to {req['warehouse']}, so your reply to request {rid} "
+                             "was not recorded.")
             return {**result, "reason": "place_not_allowed"}
         user = allowed[0]
         actor = user["name"] or user["email"] or user["phone"] or f"user:{user['user_id']}"
