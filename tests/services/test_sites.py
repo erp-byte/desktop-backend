@@ -62,8 +62,8 @@ def test_no_key_belongs_to_two_sites_and_no_alias_is_redundant():
 
 def test_every_row_is_well_formed():
     assert [r["canonical"] for r in TABLE] == [
-        "W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur", "Rishi", "Savla D-39",
-        "Savla D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold Storage", "Cold Storage", "Dev Int",
+        "W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur", "Packing Material", "Rishi",
+        "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold Storage", "Cold Storage", "Dev Int",
     ]
     for row in TABLE:
         assert set(row) == {"canonical", "kind", "company", "grant_code", "display",
@@ -93,6 +93,7 @@ SPELLINGS = {
     "F53": ["F53", "Warehouse F53", "APMC F53", "apmc-f53"],
     "Unazo": ["Unazo", "UNAZO", "Unazo Corporation", "UNAZO CORPORATION", "unazo-corporation"],
     "CFPL Jaipur": ["CFPL Jaipur", "CFPL JAIPUR", "cfpl-jaipur", "Jaipur", "JAIPUR"],
+    "Packing Material": ["Packing Material", "PACKING MATERIAL", "packing-material"],
     "Rishi": ["Rishi", "RISHI", "Rishi Cold", "Rishi Cold Storage", "Rishi Cold Storage Pvt Ltd"],
     "Savla D-39": ["Savla D-39", "savla d39", "savla-d39", "savla-d-39", "D-39", "D39",
                    "Savla D-39 Cold", "savla d39 cold", "Savla D-39 Cold Storage",
@@ -246,11 +247,13 @@ def test_scope_keys_bound_into_the_norm_any_clause_match_every_stored_spelling()
 # ── The lists ──────────────────────────────────────────────────────────────
 
 def test_lists():
-    assert S.warehouse_sites() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur"]
+    assert S.warehouse_sites() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur",
+                                 "Packing Material"]
     assert S.cold_sites() == ["Rishi", "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo",
                               "PM Cold Storage"]
     assert S.to_sites() == S.warehouse_sites() + S.cold_sites()
-    assert S.grantable_codes() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur", "Rishi",
+    assert S.grantable_codes() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur",
+                                   "Packing Material", "Rishi",
                                    "D-39", "D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold"]
 
 
@@ -338,3 +341,18 @@ def test_cfpl_jaipur():
     assert "CFPL Jaipur" in S.to_sites() and "CFPL Jaipur" in S.grantable_codes()
     assert F.declared_floors(["CFPL Jaipur"]) == ["Production"]
     assert F.FLOORS_BY_WAREHOUSE[F.normalise_warehouse("CFPL Jaipur")] == ["Production"]
+
+
+def test_packing_material():
+    """Added 2026-12-22: a warehouse of its own for packing material, one floor, PM Store, first
+    stocked from Tally's PM Stock Group Summary. Stock Take keys it "PACKING MATERIAL", and Material
+    In receives PM booked to it onto that same floor."""
+    from app.modules.purchase.services.stock_take_sync import stock_take_place
+    from app.modules.stock_take import floors as F
+    for raw in ("Packing Material", "PACKING MATERIAL", "packing-material"):
+        assert S.canonical_site(raw) == "Packing Material", raw
+        assert S.site_kind(raw) == "warehouse" and not S.is_cold_site(raw), raw
+    assert "Packing Material" in S.grantable_codes()
+    assert F.declared_floors(["Packing Material"]) == ["PM Store"]
+    assert F.FLOORS_BY_WAREHOUSE[F.normalise_warehouse("Packing Material")] == ["PM Store"]
+    assert stock_take_place("Packing Material") == ("PACKING MATERIAL", "PM Store")

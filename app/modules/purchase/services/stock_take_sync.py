@@ -45,6 +45,8 @@ STOCK_TYPE = "Fresh Stock"
 _PLACES: dict[str, tuple[str, str]] = {
     "W202": ("W202", "Store"),
     "A185": ("A185", "A185 Stores"),
+    # PM receives onto the floor the Tally PM load (entry_id PM1222) counted.
+    "Packing Material": ("PACKING MATERIAL", "PM Store"),
     "Savla D-39": ("D39", "Savla"),
     "Savla D-514": ("D514", "Savla"),
     "Savla Bond": ("D514", "Savla Bond"),

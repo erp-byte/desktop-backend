@@ -77,6 +77,16 @@
       "aliases": ["Jaipur"]
     },
     {
+      "canonical": "Packing Material",
+      "kind": "warehouse",
+      "company": null,
+      "grant_code": "Packing Material",
+      "display": "Packing Material",
+      "address": "",
+      "destination": true,
+      "aliases": []
+    },
+    {
       "canonical": "Rishi",
       "kind": "cold",
       "company": "cdpl",

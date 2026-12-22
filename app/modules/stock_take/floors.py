@@ -39,6 +39,9 @@ FLOORS_BY_WAREHOUSE: dict[str, list[str]] = {
     # normalise_warehouse makes of its grant code "CFPL Jaipur" (upper case,
     # '-' dropped), which is how every lookup here reaches it.
     "CFPL JAIPUR": ["Production"],
+    # Added 2026-12-22: Packing Material, a warehouse of its own for PM, one floor.
+    # First stocked from Tally's PM Stock Group Summary (entry_id PM1222).
+    "PACKING MATERIAL": ["PM Store"],
 }
 
 
