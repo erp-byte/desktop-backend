@@ -87,6 +87,16 @@
       "aliases": []
     },
     {
+      "canonical": "H60",
+      "kind": "warehouse",
+      "company": null,
+      "grant_code": "H60",
+      "display": "Warehouse H60",
+      "address": "",
+      "destination": true,
+      "aliases": []
+    },
+    {
       "canonical": "Rishi",
       "kind": "cold",
       "company": "cdpl",
