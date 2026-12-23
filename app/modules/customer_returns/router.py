@@ -170,6 +170,17 @@ def _ensure_writable() -> None:
         )
 
 
+def _read_scope(user: AuthUser) -> list[str] | None:
+    """The factory units a reader's list and export are limited to: the warehouses a
+    non-admin is locked to (auth_user.allowed_warehouses), or None for no limit — an
+    admin, or a user with no warehouse lock. A store head so sees the returns of
+    their own warehouses only. One return opened by id is not limited: its approvers
+    review it whatever their warehouses."""
+    if user.is_admin or not user.allowed_warehouses:
+        return None
+    return list(user.allowed_warehouses)
+
+
 @router.get("/export")
 async def export_customer_returns(
     request: Request,
@@ -188,7 +199,7 @@ async def export_customer_returns(
         rows = await query_service.export_cr_records(
             conn, company=company, status=status, customer=customer,
             factory_unit=factory_unit, from_date=from_date, to_date=to_date,
-            sort_by=sort_by, sort_order=sort_order,
+            sort_by=sort_by, sort_order=sort_order, within_units=_read_scope(user),
         )
         rtv_ids = list({r["RTV ID"] for r in rows if r["RTV ID"]})
         edited = await query_service.get_edited_cells(conn, rtv_ids)
@@ -356,6 +367,7 @@ async def list_customer_returns(
             conn, company=company, page=page, per_page=per_page, status=status,
             factory_unit=factory_unit, customer=customer, from_date=from_date,
             to_date=to_date, sort_by=sort_by, sort_order=sort_order,
+            within_units=_read_scope(user),
         )
 
 

@@ -2,11 +2,12 @@
 
 Every create, edit, delete and box write depends on cr_permission(sub_module, action):
 
-  * admins pass, as on the screens (which open only for admins today);
+  * admins pass, as on the screens;
   * anyone else needs a role granted customer_returns.<sub_module>.<action>, the
-    catalog in app/db/133_customer_returns_permissions.sql. No role is granted any
-    of them yet, so until one is, only admins write; a missing catalog (migration
-    not applied) refuses the same way, since check_permission finds no grant;
+    catalog in app/db/133_customer_returns_permissions.sql. store_head holds all
+    four (app/db/163_customer_returns_store_head.sql), and the screens open for
+    whoever holds returns.create; a missing catalog (migration not applied) refuses
+    everyone but admins, since check_permission finds no grant;
   * a user locked to companies (auth_user.allowed_entities) writes only to those,
     and one locked to warehouses (allowed_warehouses) only to returns of those
     factory units — both the return's own unit and, when the request sets one, the
@@ -28,7 +29,8 @@ warehouse role needs create, edit, delete and boxes.edit together; boxes.edit al
 covers boxes after approval.
 
 Reads stay login-only: a business head reviews a return in the app without being
-an admin, and deciding one is approval_service's own who / when rule.
+an admin, and deciding one is approval_service's own who / when rule. The list and
+the export are narrowed to a warehouse-locked reader's own units (router._read_scope).
 """
 from __future__ import annotations
 

@@ -417,7 +417,10 @@ async def list_crs(conn, *, company: str, page: int, per_page: int,
                    status: Optional[str] = None, factory_unit: Optional[str] = None,
                    customer: Optional[str] = None, from_date: Optional[str] = None,
                    to_date: Optional[str] = None, sort_by: str = "created_ts",
-                   sort_order: str = "desc") -> dict:
+                   sort_order: str = "desc",
+                   within_units: Optional[list[str]] = None) -> dict:
+    """`within_units` is the reader's warehouse lock (router._read_scope): when given,
+    only returns of those factory units are listed, whatever `factory_unit` asks for."""
     tables = cr_table_names(company)
     clauses: list[str] = ["1=1"]
     args: list[Any] = []
@@ -425,6 +428,8 @@ async def list_crs(conn, *, company: str, page: int, per_page: int,
         args.append(status); clauses.append(f"h.status = ${len(args)}")
     if factory_unit:
         args.append(scope_keys(factory_unit)); clauses.append(_factory_unit_clause(len(args)))
+    if within_units is not None:
+        args.append(scope_keys(within_units)); clauses.append(_factory_unit_clause(len(args)))
     if customer:
         args.append(f"%{_like_escape(customer)}%")
         clauses.append(f"h.customer ILIKE ${len(args)} ESCAPE '\\'")
@@ -526,16 +531,19 @@ def _export_row(r: dict) -> dict:
 
 async def export_cr_records(conn, *, company: str, status=None, customer=None,
                             factory_unit=None, from_date=None, to_date=None,
-                            sort_by="created_ts", sort_order="desc") -> list:
+                            sort_by="created_ts", sort_order="desc",
+                            within_units: Optional[list[str]] = None) -> list:
     """Flattened header⋈line⋈box rows for Excel export. Boxes are scoped to their
     matching line (article_description = item_description) per the design; a box
-    with no matching line does not appear."""
+    with no matching line does not appear. `within_units` as in list_crs."""
     tables = cr_table_names(company)
     clauses, args = ["1=1"], []
     if status:
         args.append(status); clauses.append(f"h.status = ${len(args)}")
     if factory_unit:
         args.append(scope_keys(factory_unit)); clauses.append(_factory_unit_clause(len(args)))
+    if within_units is not None:
+        args.append(scope_keys(within_units)); clauses.append(_factory_unit_clause(len(args)))
     if customer:
         args.append(f"%{_like_escape(customer)}%")
         clauses.append(f"h.customer ILIKE ${len(args)} ESCAPE '\\'")
