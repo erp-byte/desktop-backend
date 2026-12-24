@@ -1,0 +1,5 @@
+# Candor ERP connector for Claude. Needs Python 3.11 or newer.
+# Install into its own virtualenv, not the backend's: the backend pins mcp 1.x
+# for the older mcp_*.py servers, and this connector needs mcp 2.x.
+mcp>=2.4,<3        # Model Context Protocol SDK (MCPServer, OAuth endpoints, uvicorn)
+httpx>=0.27,<1     # calls to the ERP backend

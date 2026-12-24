@@ -1,0 +1,11 @@
+# Settings and sign-in state stay on the server, never in the repo.
+.env
+connector_state.sqlite3*
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+__pycache__/
+*.pyc
+.venv/
+venv/
