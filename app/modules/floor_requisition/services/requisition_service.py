@@ -52,6 +52,18 @@ STATUSES = ("raised", "issued", "received", "cancelled")
 MAX_PAGE_SIZE = 500
 _TEXT_LIMIT = 500
 
+#: The floor of a process order request raised before the article's first process
+#: has a floor (or before it has any process). floor_requisition.floor is NOT
+#: NULL, so it is stored as this, and attach_line_requests replaces it with the
+#: job card's floor once the card is made (approving needs a floor on every step).
+NO_FLOOR = "Floor not set"
+
+# A process order line's first live job card: the one that carries its RM indent
+# and is issued its material (production router _attach_line_requests).
+_FIRST_CARD_SQL = (
+    "SELECT job_card_id FROM job_card_v2 WHERE plan_line_id = $1 AND deleted_at IS NULL "
+    "ORDER BY step_number, job_card_id LIMIT 1")
+
 COLS = """requisition_id, job_card_id, warehouse, floor, material_sku_name, item_type,
           requested_qty, requested_unit, required_qty, required_unit,
           available_qty, available_unit, shortage_qty, shortage_unit,
@@ -233,13 +245,23 @@ async def raise_requisition(conn, user, *, job_card_id: int, material_sku_name: 
 
 async def raise_for_plan_line(conn, user, *, plan_line_id: int, material_sku_name: str,
                               requested_qty: Any, note: Optional[str]) -> dict[str, Any]:
-    """Raise a request for a process order line that has no job card yet.
+    """Raise a request for a process order line (from the process order, not a job card).
 
     The place is the plan's factory and the floor of the line's FIRST process
     (where a job card's material is issued to). The article must be an RM or PM
     line of the line's BOM; its unit and what the line needs of it are read here,
     as raise_requisition reads them from the job card. The stock in the snapshot
     is that floor's, the figure the job card's Material allocation tab shows.
+
+    NOT DEPENDENT ON FLOORS OR PROCESSES (24 Dec 2026). A line whose first
+    process has no floor yet, or that has no process at all, is requested all the
+    same: the floor is stored as NO_FLOOR, the snapshot counts no floor stock,
+    and the job card's floor replaces it when the card is made.
+
+    A line that already has job cards (an approved process order) gets the
+    request on its first card straight away, as one raised from that card would
+    be, so it shows on the card's Material allocation tab and the floor receives
+    it there.
 
     The floor is not checked against the caller's Stock Take places: this is
     raised by a planner from the process order, who is granted factories, not
@@ -264,11 +286,11 @@ async def raise_for_plan_line(conn, user, *, plan_line_id: int, material_sku_nam
         raise RequisitionError(422, "plan_cancelled", "This process order is cancelled.",
                                plan_line_id=plan_line_id)
     warehouse = _normalise_warehouse(line["warehouse"])
-    floor = (line["floor"] or "").strip()
-    if not warehouse or not floor:
+    if not warehouse:
         raise RequisitionError(422, "line_has_no_place",
-                               "Set a floor on this article's first process before requesting material for it.",
+                               "This process order has no factory, so material cannot be requested for it.",
                                plan_line_id=plan_line_id)
+    floor = (line["floor"] or "").strip() or None
 
     key = rules.article_key(material_sku_name)
     bom = None
@@ -298,10 +320,13 @@ async def raise_for_plan_line(conn, user, *, plan_line_id: int, material_sku_nam
     gross = net / (1 - loss / 100.0) if loss < 100 else net
     indent_lines = [(bom["uom"], round(gross, 3), round(net, 3))] if net > 0 else []
 
-    stock = await floor_stock_service.fetch_floor_stock(conn, warehouse=warehouse, floor=floor)
+    # No floor yet: no floor stock to count, so nothing is available there.
+    items = ((await floor_stock_service.fetch_floor_stock(conn, warehouse=warehouse, floor=floor))["items"]
+             if floor else [])
     snap = rules.snapshot(
         unit=unit, indent_lines=indent_lines,
-        stock=[s for s in stock["items"] if rules.article_key(s["item_name"]) == key])
+        stock=[s for s in items if rules.article_key(s["item_name"]) == key])
+    floor = floor or NO_FLOOR
     actor = rules.actor_name(user)
 
     async def _insert():
@@ -338,6 +363,15 @@ async def raise_for_plan_line(conn, user, *, plan_line_id: int, material_sku_nam
         raise RequisitionError(409, "open_requisition_exists",
                                f"Requisition {open_id} for this article is still waiting for store.",
                                requisition_id=open_id) from None
+
+    # The line already has job cards: the request goes onto the first one now.
+    # If that card already has an open request for the article, it stays on the
+    # line (attach_line_requests' rule) and is returned as raised.
+    first_card = await conn.fetchval(_FIRST_CARD_SQL, plan_line_id)
+    if first_card is not None:
+        await attach_line_requests(conn, plan_line_id, rm_job_card_id=first_card)
+        row = await conn.fetchrow(
+            f"SELECT {COLS} FROM floor_requisition WHERE requisition_id = $1", row["requisition_id"])
     return row_out(row)
 
 
@@ -356,6 +390,9 @@ async def attach_line_requests(conn, plan_line_id: int, *, rm_job_card_id: Optio
     can each hold an open request for the same article, and only one open request
     per job card + article is allowed. The second stays on its line (still
     visible to Stores), rather than failing the job card creation.
+
+    A request raised before the line had a floor (NO_FLOOR) takes the job card's
+    floor here, so that floor sees it and can receive it.
     """
     rows = await conn.fetch(
         "SELECT requisition_id, item_type, status FROM floor_requisition "
@@ -371,9 +408,12 @@ async def attach_line_requests(conn, plan_line_id: int, *, rm_job_card_id: Optio
         try:
             async with conn.transaction():
                 await conn.execute(
-                    "UPDATE floor_requisition SET job_card_id = $2 "
+                    "UPDATE floor_requisition SET job_card_id = $2, "
+                    "floor = CASE WHEN floor = $3 THEN COALESCE("
+                    "(SELECT NULLIF(BTRIM(j.floor), '') FROM job_card_v2 j WHERE j.job_card_id = $2), "
+                    "floor) ELSE floor END "
                     "WHERE requisition_id = $1 AND job_card_id IS NULL",
-                    r["requisition_id"], target)
+                    r["requisition_id"], target, NO_FLOOR)
         except asyncpg.UniqueViolationError:
             log.info("floor requisition %s stays on line %s: job card %s already has an open "
                      "request for the article", r["requisition_id"], plan_line_id, target)
