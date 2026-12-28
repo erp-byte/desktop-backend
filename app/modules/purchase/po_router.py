@@ -484,11 +484,13 @@ async def send_qc_intimation(
     body: PoIntimationRequest,
     user: AuthUser = Depends(require_permission("purchase", "material_in", "point", action="create")),
 ):
-    """Send a QC Inward Intimation WhatsApp message to all active qc_member /
-    qc_manager users, with a generated article-list PNG as the header image.
+    """Record the selected articles as QC arrivals (one qc_intimation row each,
+    which QC's inward inspection works from).
 
-    Returns per-recipient send status; never hard-fails on WhatsApp errors so
-    the caller can surface partial success.
+    Until 28 Dec 2026 this also sent the qc_inward_intimation WhatsApp message
+    to every active qc_inspector and qc_manager; QC is not messaged any more
+    (the user's decision), so the reply lists no recipients and one skipped
+    entry, reason qc_not_messaged, which the page explains.
     """
     # Load PO header (404 if missing or another entity's).
     header = await _fetch_header(request, transaction_no, include_deleted=False, user=user)

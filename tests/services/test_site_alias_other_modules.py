@@ -12,8 +12,7 @@ What is pinned:
   - P1-29: the lot picker's warehouse filter and its other-warehouses exclusion match
     every spelling of the site, a batch with no warehouse recorded is still an "other
     warehouse", and is_cold_storage is the cold kind (or a cold floor);
-  - P1-35: the v1 job-card list's factory lock and filter compare sites; the notify-qc
-    recipients match a role's warehouse scope by site;
+  - P1-35: the v1 job-card list's factory lock and filter compare sites;
   - P1-09: the ledger names its godowns from the site table and groups exactly as
     before; where it differs from the table is pinned (as reported to the lead);
   - the pending-stock Swagger text and docs/interunit-transfer-flow.md describe the
@@ -37,7 +36,7 @@ from app.modules.auth.services import permission_service
 from app.modules.customer_returns.services import box_service, mail_service
 from app.modules.ledger.services import godown_alias
 from app.modules.production import router as production_router
-from app.modules.production.services import lot_issuance_service, qc_notify, wa_notify
+from app.modules.production.services import lot_issuance_service
 from tests.services.test_cold_pick_and_search_r3 import _predicate
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -244,7 +243,7 @@ def test_is_cold_storage_is_the_cold_kind_or_a_cold_floor():
     assert _lots(lot_issuance_service.get_lots_other_warehouses)["B-SUP"] is True
 
 
-# ── P1-35: v1 job cards and the notify-qc recipients ─────────────────────────
+# ── P1-35: v1 job cards ──────────────────────────────────────────────────────
 CARDS = [{"job_card_id": n, "factory": f, "deleted_at": None}
          for n, f in enumerate(("A-185", "A185", "Warehouse A185", "W-202", "Savla D-39"), 1)]
 
@@ -288,54 +287,6 @@ def test_the_v1_job_card_lock_and_filter_compare_factories_as_sites():
     with pytest.raises(HTTPException) as exc:
         _cards(_user("A185"), factory="W202")
     assert exc.value.status_code == 403
-
-
-class _QCConn:
-    def __init__(self, factory):
-        self.factory = factory
-        self.recipient_calls: list[tuple[str, tuple]] = []
-
-    def transaction(self):
-        class _Tx:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-        return _Tx()
-
-    async def fetchrow(self, sql, *args):
-        return {"status": "completed", "entity": "cfpl", "factory": self.factory, "floor": "floor-1"}
-
-    async def fetch(self, sql, *args):
-        self.recipient_calls.append((_ws(sql), args))
-        return []
-
-
-def test_the_qc_recipients_match_a_roles_warehouse_scope_by_site(monkeypatch):
-    # Notify QC emails the QC holders whose grants cover the card (wa_notify.covering,
-    # by_site): the factory is matched as a site, so a role scoped 'Warehouse W202'
-    # or 'w-202' is told about a card at 'W-202', as the job card lists filter.
-    scopes = (["W202"], ["Warehouse W202"], ["w-202", "A185"], ["A185"], ["Cold Storage"])
-    holders = [{"user_id": i, "name": f"qc{i}", "email": f"qc{i}@example.com", "phone": None,
-                "allowed_warehouses": s, "allowed_floors": []} for i, s in enumerate(scopes)]
-    sent: dict = {}
-
-    async def _holders(conn, roles):
-        return holders
-
-    async def _dispatch(conn, **kw):
-        sent.update(kw)
-        return {"notification_id": 1,
-                "outcomes": [{"name": r["full_name"], "delivered": True} for r in kw["recipients"]]}
-    monkeypatch.setattr(wa_notify, "role_holders", _holders)
-    monkeypatch.setattr(qc_notify, "dispatch", _dispatch)
-    user = SimpleNamespace(user_id=9, full_name="Floor", email=None, phone=None)
-    out = asyncio.run(production_router.notify_qc_v2(_request(_QCConn("W-202")), 5, None, user=user))
-    assert [r["user_id"] for r in sent["recipients"]] == [0, 1, 2]
-    assert out["message"] == "Emailed qc0, qc1, qc2."
-    assert wa_notify.covers_site(["Warehouse W202"], [], "W-202", "floor-1")
-    assert not wa_notify.covers_place(["Warehouse W202"], [], "W-202", "floor-1")   # code match only
 
 
 # ── P1-09: the ledger's godowns ──────────────────────────────────────────────

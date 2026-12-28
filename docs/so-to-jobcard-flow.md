@@ -31,8 +31,7 @@ flowchart TD
     F4 -->|"more batches this JC"| F1
     F4 -->|"no · final FG"| G1["FG produced · boxes / QR"]
 
-    G1 --> Q1["notify-QC → QC verification (job_card_qc_v2)"]
-    Q1 --> Q2["Role sign-offs (job_card_sign_off)"]
+    G1 --> Q2["Role sign-offs (job_card_sign_off)"]
     Q2 --> H1{"Complete gate:<br/>no open shift · all batches closed · mass balance IS_BALANCED"}
     H1 -->|fail| HB["Blocked — fix balance / close batches<br/>(admin can force with request_id)"]
     H1 -->|pass| H2["JC status = completed"]
@@ -72,7 +71,7 @@ stateDiagram-v2
 | 5 · Start | `PUT /job-cards-v2/{id}/start` | `job_card_batch_v2` (auto-open) | in_progress |
 | 6 · Batch run | `POST …/batches/open` · `POST …/outputs` · `POST …/batches/{id}/close` | `job_card_output_v2`, `_consumption_v2`, `_byproducts_v2`, `_balance_material_v2`, `_batch_v2` | (per-batch open → closed) |
 | 6b · Chain dispatch | `close` auto-dispatch · `POST …/dispatch-to-next` | `job_card_partial_dispatch_v2` | downstream unlocked |
-| 7 · QC & sign-off | `POST …/notify-qc` · `POST …/sign-off` | `job_card_qc_v2`, `job_card_sign_off` | — |
+| 7 · Sign-off | `POST …/sign-off` | `job_card_sign_off` | — |
 | 8 · Complete | `PUT /job-cards-v2/{id}/complete` | `job_card_accounting_v2` (IS_BALANCED) | completed |
 | 9 · Close | `PUT /job-cards-v2/{id}/close` | `job_card_v2` · plan roll-up | closed → plan `executed` |
 

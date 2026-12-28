@@ -267,7 +267,7 @@ class PoIntimationSkip(BaseModel):
 
 
 class PoIntimationResponse(BaseModel):
-    template: str
+    template: str | None = None     # None since 28 Dec 2026: no WhatsApp template is sent
     recipients: list[PoIntimationRecipient] = Field(default_factory=list)
     skipped: list[PoIntimationSkip] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
