@@ -56,6 +56,9 @@ WAREHOUSE_LABELS: dict[str, str] = {
     "ESKIMO": "Eskimo",
     "SUPREME": "Supreme",
     "PM COLD": "PM Cold Storage",
+    # Added 2026-12-29: a CFPL cold store, first in the 28 Dec 2026 cold storage
+    # report (Unit and Storage Location "SHEETAl COLD").
+    "SHEETAL COLD": "Sheetal Cold Storage",
 }
 
 #: The third-party cold stores, listed after the factories on screens and sheets.

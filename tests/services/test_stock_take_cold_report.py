@@ -3,7 +3,7 @@
 The load SQL was checked against the script it replaces on every report in
 backend/ (12 Nov - 28 Dec 2026, 27 identical; 11 Dec now loads where the script
 refused a blank Eskimo location, line for line as COLD1211 was loaded by hand;
-28 Dec leaves out SHEETAl COLD) and run end to end, preview / apply / read-back /
+28 Dec left out SHEETAl COLD until Sheetal Cold was added on 29 Dec) and run end to end, preview / apply / read-back /
 mail-not-configured, on a copy of the live database in a rolled-back
 transaction. These tests cover the rules that need no database, on a workbook
 built here.
@@ -32,6 +32,7 @@ SKU = [
     {'particulars': 'CALIFORNIA PISTA', 'item_type': 'rm', 'item_group': 'Pista', 'sub_group': 'Inshell'},
     {'particulars': 'OFF-GRADE DATES', 'item_type': 'rm', 'item_group': 'Dates', 'sub_group': 'Off grade'},
     {'particulars': 'DATE SYRUP', 'item_type': 'rm', 'item_group': 'Dates', 'sub_group': 'Syrup'},
+    {'particulars': '25kg al barakah date syrup v1', 'item_type': 'rm', 'item_group': 'dates', 'sub_group': 'syrup'},
 ]
 
 
@@ -74,7 +75,9 @@ STANDARD = [
     line('Rishi', 'Rishi', 'Wet Dates Seedless Khalas', 80, sub='Khalas-Rej'),  # off grade
     line('A-185', 'A-185 Cold', 'Wet Dates Seedless Khalas', 999),            # counted on the floor app
     line('D-39', 'Savla', 'California Pista', 0, group='Pista', sub='Inshell'),  # 0 kg
+    # Sheetal Cold, spelled as the 28 Dec 2026 sheet spells it; a Stock Take store from 29 Dec.
     line('SHEETAl COLD', 'SHEETAl COLD', '25KG AL BARAKAH DATE SYRUP V1', 23770, group='Date Syrup', sub='Syrup'),
+    line('KOOL KING', 'KOOL KING', 'DATE SYRUP', 500, group='Date Syrup', sub='Syrup'),  # not a Stock Take store
 ]
 
 
@@ -117,7 +120,9 @@ def test_no_report_date():
     ('Eskimo', '', ('Eskimo', 'Eskimo')),             # one store: blank means it
     ('PM Cold', '', ('PM Cold', 'PM Cold')),
     ('D-514', '', None),                              # two stores: blank is unknown
-    ('SHEETAl COLD', 'SHEETAl COLD', None),           # not a Stock Take store
+    ('SHEETAl COLD', 'SHEETAl COLD', ('Sheetal Cold', 'Sheetal Cold')),  # the 28 Dec sheet's spelling
+    ('Sheetal Cold', '', ('Sheetal Cold', 'Sheetal Cold')),
+    ('KOOL KING', 'KOOL KING', None),                 # not a Stock Take store
 ])
 def test_resolve_place(unit, loc, want):
     assert L.resolve_place(unit, loc) == want
@@ -128,18 +133,21 @@ def test_resolve_place(unit, loc, want):
 def test_build_maps_every_line():
     sql, s = L.build(report(STANDARD), SKU, {}, entered_by='Asha Patil')
     assert s['entry_id'] == 'COLD1228'
-    assert s['lines'] == 4
+    assert s['lines'] == 5
     assert {k: (n, float(kg)) for k, (n, kg) in s['places'].items()} == {
         ('D-39', 'Savla'): (1, 500.0), ('D-514', 'Savla Bond'): (1, 250.0),
-        ('Eskimo', 'Eskimo'): (1, 120.0), ('Rishi', 'Rishi'): (1, 80.0)}
+        ('Eskimo', 'Eskimo'): (1, 120.0), ('Rishi', 'Rishi'): (1, 80.0),
+        ('Sheetal Cold', 'Sheetal Cold'): (1, 23770.0)}
     assert (s['skipped'], s['skipped_kg'], s['zero']) == (1, 999.0, 1)
-    assert s['unknown_places'] == [{'unit': 'SHEETAl COLD', 'location': 'SHEETAl COLD',
-                                    'lines': 1, 'kg': 23770.0, 'rows': [13]}]
+    assert s['unknown_places'] == [{'unit': 'KOOL KING', 'location': 'KOOL KING',
+                                    'lines': 1, 'kg': 500.0, 'rows': [14]}]
     assert "'WET DATES SEEDLESS KHALAS'" in sql                   # the alias, as the article
     assert "'Off Grade/Rejection'" in sql and 'Khalas-Rej' in sql
     assert "'Asha Patil'" in sql and "'Kaushal'" not in sql
-    assert 'SHEETAl COLD' in sql.split('BEGIN;')[0]               # named under NOT LOADED
-    assert "'SHEETAl COLD'" not in sql                            # and nowhere in the writes
+    assert 'KOOL KING' in sql.split('BEGIN;')[0]                  # named under NOT LOADED
+    assert "'KOOL KING'" not in sql                               # and nowhere in the writes
+    assert "'Sheetal Cold'" in sql and "'SHEETAl COLD'" not in sql  # written as Stock Take spells it
+    assert "'25KG AL BARAKAH DATE SYRUP V1'" in sql
 
 
 def test_earlier_spelling_wins():
@@ -169,8 +177,8 @@ def test_unmapped_lines_stop_the_load_and_are_all_listed():
         L.build(report(rows), SKU, {})
     assert e.value.code == 'unmapped_lines' and e.value.status == 422
     problems = {d['row']: d['problem'] for d in e.value.details['lines']}
-    assert problems[14] == 'MYSTERY NUTS'
-    assert 'more than one store' in problems[15]
+    assert problems[15] == 'MYSTERY NUTS'
+    assert 'more than one store' in problems[16]
 
 
 def test_ambiguous_article_stops_the_load():
@@ -253,10 +261,11 @@ def test_cold_tables_cover_every_store_but_a185_cold():
     day, tables, stores = M.cold_tables(report(STANDARD))
     assert day == '28-Dec-26'
     assert [t[0] for t in tables] == ['cold_dates', 'cold_other_than_dates']
-    assert 'SHEETAl COLD' in stores and 'A-185 Cold' not in stores
+    assert 'Sheetal Cold' in stores and 'SHEETAl COLD' not in stores   # Stock Take's spelling
+    assert 'KOOL KING' in stores and 'A-185 Cold' not in stores       # unknown stores are still shown
     assert 'Eskimo' in stores                            # its blank location is its only store
     dates_kg = tables[0][3][0]
-    assert dates_kg == 500 + 120 + 80 + 23770           # by group, not the Dates/OTD tag
+    assert dates_kg == 500 + 120 + 80 + 23770 + 500     # by group, not the Dates/OTD tag
     assert tables[1][3][0] == 250                        # the pista, tagged Dates in the sheet
 
 
@@ -351,7 +360,7 @@ async def test_apply_loads_the_stock_before_the_mail(tmp_path, monkeypatch):
 
     pv = await U.preview(_pool(), workbook(STANDARD), 'r.xlsx', uploaded_by='Asha Patil', user_id=5)
     assert order == [('load', True)]
-    assert pv['entry_id'] == 'COLD1228' and pv['not_loaded_stores'][0]['unit'] == 'SHEETAl COLD'
+    assert pv['entry_id'] == 'COLD1228' and pv['not_loaded_stores'][0]['unit'] == 'KOOL KING'
 
     out = await U.apply(_pool(), SimpleNamespace(), pv['token'], uploaded_by='Asha Patil', user_id=5)
     assert order == [('load', True), ('load', False), ('read back',), ('mail', 'Asha Patil')]

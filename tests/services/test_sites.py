@@ -63,7 +63,8 @@ def test_no_key_belongs_to_two_sites_and_no_alias_is_redundant():
 def test_every_row_is_well_formed():
     assert [r["canonical"] for r in TABLE] == [
         "W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur", "Packing Material", "H60", "Rishi",
-        "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold Storage", "Cold Storage", "Dev Int",
+        "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold Storage", "Sheetal Cold", "Cold Storage",
+        "Dev Int",
     ]
     for row in TABLE:
         assert set(row) == {"canonical", "kind", "company", "grant_code", "display",
@@ -251,11 +252,12 @@ def test_lists():
     assert S.warehouse_sites() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur",
                                  "Packing Material", "H60"]
     assert S.cold_sites() == ["Rishi", "Savla D-39", "Savla D-514", "Savla Bond", "Supreme", "Eskimo",
-                              "PM Cold Storage"]
+                              "PM Cold Storage", "Sheetal Cold"]
     assert S.to_sites() == S.warehouse_sites() + S.cold_sites()
     assert S.grantable_codes() == ["W202", "A185", "A101", "A68", "F53", "Unazo", "CFPL Jaipur",
                                    "Packing Material", "H60", "Rishi",
-                                   "D-39", "D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold"]
+                                   "D-39", "D-514", "Savla Bond", "Supreme", "Eskimo", "PM Cold",
+                                   "Sheetal Cold"]
 
 
 def test_pm_cold_storage():
@@ -267,6 +269,18 @@ def test_pm_cold_storage():
     assert S.display_site("PM Cold") == "PM Cold Storage" and S.site_address("PM Cold Storage") == ""
     assert not S.same_site("PM Cold Storage", "Cold Storage")
     assert "PM Cold Storage" in S.to_sites() and "PM Cold" in S.grantable_codes()
+
+
+def test_sheetal_cold():
+    """Added 2026-12-29: a CFPL cold store, first in the 28 Dec 2026 cold storage report as
+    "SHEETAl COLD". Granted as "Sheetal Cold", the warehouse its Stock Take rows carry."""
+    for raw in ("Sheetal Cold", "SHEETAl COLD", "sheetal-cold", "Sheetal Cold Storage"):
+        assert S.canonical_site(raw) == "Sheetal Cold", raw
+        assert S.is_cold_site(raw) and S.cold_company(raw) == "cfpl", raw
+    assert S.display_site("Sheetal Cold") == "Sheetal Cold Storage" and S.site_address("Sheetal Cold") == ""
+    assert not S.same_site("Sheetal Cold", "Cold Storage")
+    assert not S.same_site("Sheetal Cold", "PM Cold Storage")
+    assert "Sheetal Cold" in S.to_sites() and "Sheetal Cold" in S.grantable_codes()
 
 
 def test_cold_storage_is_in_no_list():

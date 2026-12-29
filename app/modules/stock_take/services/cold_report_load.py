@@ -25,13 +25,13 @@ WHAT STOPS A LOAD, and what does not:
     with different categories, STOPS it: map it in ALIASES first. Loading it
     under a guessed name would leave the real article's old count standing;
   * a blank Storage Location stops it only where the Unit has more than one
-    store (D-514: Savla and Savla Bond). Rishi / Eskimo / PM Cold / D-39 have
-    one store each, so a blank one means that store;
-  * a store Stock Take does not have (SHEETAl COLD, first seen in the 28 Dec 2026
-    report) does NOT stop it. Its lines are left out and listed as "not loaded"
-    on the preview, the same as A-185 Cold, and are still in the mail's cold
-    storage images (those are built from the report). Add the store to PLACES,
-    and to sites.json / floors.py, to have it counted.
+    store (D-514: Savla and Savla Bond). Rishi / Eskimo / PM Cold / Sheetal Cold /
+    D-39 have one store each, so a blank one means that store;
+  * a store Stock Take does not have does NOT stop it. Its lines are left out
+    and listed as "not loaded" on the preview, the same as A-185 Cold, and are
+    still in the mail's cold storage images (those are built from the report).
+    Add the store to PLACES, and to sites.json / floors.py, to have it counted
+    (SHEETAl COLD, first seen in the 28 Dec 2026 report, was added so on 29 Dec).
 
 The load itself is the SQL build() writes, run in one transaction by run(). It
 refuses to load a day twice (counts on the same day are summed, so a second load
@@ -54,7 +54,10 @@ DEFAULT_ENTERED_BY = 'Kaushal'
 SKIP_UNITS = {'A-185'}
 PLACES = [('D-39', 'Savla'), ('D-514', 'Savla'), ('D-514', 'Savla Bond'), ('Rishi', 'Rishi'), ('Eskimo', 'Eskimo'),
           # First in the 7 Nov 2026 report; the user confirmed it is a cold store of its own.
-          ('PM Cold', 'PM Cold')]
+          ('PM Cold', 'PM Cold'),
+          # First in the 28 Dec 2026 report as Unit / Storage Location "SHEETAl COLD"
+          # (case does not matter here); added as a cold store on 29 Dec.
+          ('Sheetal Cold', 'Sheetal Cold')]
 # Tally Names with no all_sku row of their own (precedent: COLD0913 / COLD1019).
 ALIASES = {
     'AL BARAKAH FARD DATES PREMIUM A 10KG': 'AL BARAKAH FARD DATES PREMIUM - 10KG',

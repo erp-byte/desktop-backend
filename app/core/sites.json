@@ -167,6 +167,16 @@
       "aliases": []
     },
     {
+      "canonical": "Sheetal Cold",
+      "kind": "cold",
+      "company": "cfpl",
+      "grant_code": "Sheetal Cold",
+      "display": "Sheetal Cold Storage",
+      "address": "",
+      "destination": true,
+      "aliases": []
+    },
+    {
       "canonical": "Cold Storage",
       "kind": "cold",
       "company": null,

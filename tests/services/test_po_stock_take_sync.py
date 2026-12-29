@@ -30,6 +30,8 @@ from app.modules.purchase.services.stock_take_sync import (
     ("Rishi", ("RISHI", "Rishi")),
     ("Eskimo", ("ESKIMO", "Eskimo")),
     ("PM Cold Storage", ("PM COLD", "PM Cold")),
+    ("Sheetal Cold", ("SHEETAL COLD", "Sheetal Cold")),
+    ("SHEETAl COLD", ("SHEETAL COLD", "Sheetal Cold")),
     ("Supreme", ("SUPREME", "Supreme")),
     ("F53", ("F53", "F53")),
     ("A101", ("A101", "A101")),

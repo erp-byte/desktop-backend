@@ -210,7 +210,8 @@ def test_the_from_has_to_be_one_cold_store(frm):
         _create(db, _payload(_line(10, 1), frm=frm))
     assert exc.value.status_code == 400
     assert exc.value.detail.startswith("An inner cold transfer is made inside one cold store, picked as its From "
-                                       "(Rishi, Savla D-39, Savla D-514, Savla Bond, Supreme, Eskimo, PM Cold Storage); ")
+                                       "(Rishi, Savla D-39, Savla D-514, Savla Bond, Supreme, Eskimo, PM Cold Storage, "
+                                       "Sheetal Cold); ")
     assert _written(db) == []
 
 

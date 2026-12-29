@@ -194,6 +194,12 @@ def cold_tables(report: Report) -> tuple[str, list[tuple], list[str]]:
             # (11 Dec 2026: Eskimo's lines came with none, and used to drop out here).
             place = resolve_place(unit, "")
             loc = place[1] if place else (unit or "(no location)")
+        else:
+            # The store as Stock Take spells it: the 28 Dec 2026 sheet wrote
+            # "SHEETAl COLD" for Sheetal Cold. A store not in PLACES keeps the
+            # sheet's own spelling.
+            place = resolve_place(unit, loc)
+            loc = place[1] if place else loc
         if unit in SKIP_UNITS or loc in COLD_SKIP or not (unit or r[col["Total Inventory Kgs"]]):
             continue
         group = str(r[col["Group Name*"]]).strip()
@@ -233,7 +239,8 @@ def cold_tables(report: Report) -> tuple[str, list[tuple], list[str]]:
                       "Avg Rate/Kg", "Approximate Value"]),
             *body,
         ], (kg_all, val_all)))
-    order = [s for s in [*COLD_ORDER, "PM Cold"] if s in stores] + sorted(set(stores) - {*COLD_ORDER, "PM Cold"})
+    tail = ["PM Cold", "Sheetal Cold"]
+    order = [s for s in [*COLD_ORDER, *tail] if s in stores] + sorted(set(stores) - {*COLD_ORDER, *tail})
     return day, tables, order
 
 

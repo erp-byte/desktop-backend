@@ -53,6 +53,7 @@ _PLACES: dict[str, tuple[str, str]] = {
     "Rishi": ("RISHI", "Rishi"),
     "Eskimo": ("ESKIMO", "Eskimo"),
     "PM Cold Storage": ("PM COLD", "PM Cold"),
+    "Sheetal Cold": ("SHEETAL COLD", "Sheetal Cold"),
 }
 
 #: The legacy cold "From" of IMS: not one store, so there is nowhere to post to.
