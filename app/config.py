@@ -128,6 +128,11 @@ class Settings(BaseSettings):
     AWS_SESSION_TOKEN: str = ""                 # optional, for assumed-role credentials
     AWS_DEFAULT_REGION: str = ""
 
+    # ── Startup migrations (app/db/startup_migrations.py) ────────────────
+    # The server applies the files listed in STARTUP_MIGRATIONS, once each, when
+    # it starts. false = skip them (apply by hand instead).
+    RUN_STARTUP_MIGRATIONS: bool = True
+
     model_config = {"env_file": _ENV_PATH, "extra": "ignore"}
 
     @field_validator("APP_ENV")

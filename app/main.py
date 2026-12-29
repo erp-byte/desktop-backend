@@ -19,6 +19,7 @@ from app.config import Settings
 from app.core.middleware import request_context
 from app.core.openapi_tags import apply_module_feature_tags
 from app.db.connection import create_pool, close_pool
+from app.db.startup_migrations import run_startup_migrations
 from app.modules.auth.router import router as auth_router
 from app.modules.so.router import router as so_router
 from app.modules.purchase.router import router as purchase_router
@@ -122,6 +123,10 @@ async def lifespan(fastapi_app: FastAPI):
     transfer_request_notify.bind_pool(pool)
 
     await _wait_for_db(pool)
+    # Before anything reads the schema. Never raises: a failure is logged and the
+    # server starts anyway (see the module docstring).
+    fastapi_app.state.startup_migrations = (await run_startup_migrations(
+        pool, enabled=settings.RUN_STARTUP_MIGRATIONS)).as_dict()
     master_items = await load_master_items(pool)
     fastapi_app.state.master_items = master_items
     # Uploads refresh this list via item_matcher.current_master_items (TTL).
