@@ -46,6 +46,10 @@ STARTUP_MIGRATIONS: tuple[str, ...] = (
     # 28 Dec 2026: stock_take / upload for the cold storage report upload,
     # granted to inventory_manager (and admin, for the permission matrix).
     "164_stock_take_cold_report_upload.sql",
+    # 29 Dec 2026: reverse the hand-posted Stock Take issues that duplicate a
+    # floor requisition issue, logged in stocktake_duplicate_issue_fix.
+    # Preview first: scripts/preview_duplicate_issue_fix.py.
+    "165_stock_take_duplicate_issue_reversal.sql",
 )
 
 #: Taken inside each file's transaction: one worker at a time. 'MIGR'.
