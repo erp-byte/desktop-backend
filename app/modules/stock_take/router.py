@@ -14,6 +14,15 @@
     POST /api/v1/stock-take/floor-checks   a floor reports "checked, no movement"
     POST /api/v1/stock-take/floor-checks/{id}/decision
                                            an inventory manager approves / rejects
+    POST /api/v1/stock-take/cold-report/preview
+                                           a Savla / Rishi report, loaded and
+                                           rolled back: what it would write
+    POST /api/v1/stock-take/cold-report/apply
+                                           load it, then send the stock summary mail
+    POST /api/v1/stock-take/cold-report/{entry_id}/mail
+                                           send that mail again
+    GET  /api/v1/stock-take/cold-report/history
+                                           the cold storage loads, newest first
 
 Rows come from `new_stock_entries` (business_day.ENTRIES_TABLE), the canonical
 copy of the `stocktake_entries` that the separate Stock Take app
@@ -51,7 +60,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 import asyncpg
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -59,8 +68,9 @@ from app.modules.auth.middleware import AuthUser, require_permission
 from app.modules.stock_take import floors as _floors
 from app.modules.stock_take import place_scope
 from app.modules.stock_take.services import (
-    entries_export, export_xlsx, floor_check_notify, floor_check_service,
-    floor_stock_service, latest_stock_service, transactions_service,
+    cold_report_load, cold_report_upload, entries_export, export_xlsx,
+    floor_check_notify, floor_check_service, floor_stock_service,
+    latest_stock_service, transactions_service,
 )
 
 log = logging.getLogger(__name__)
@@ -1178,3 +1188,88 @@ async def decide_floor_check(
             except asyncpg.PostgresError as exc:
                 raise _db_failure(exc, "decide_floor_check", check_id=check_id,
                                   decision=body.decision, actor=_actor(user)) from exc
+
+
+# ── Cold storage report upload ──────────────────────────────────────────────
+# The Savla / Rishi report, uploaded on the Stock Take page instead of being run
+# through scripts/gen_cold_storage_load.py by hand. Preview first (loaded and
+# rolled back), then apply: the stock goes in, Stock Take is read back, and only
+# then does the stock summary mail go out. A failed mail leaves the stock in and
+# can be sent again.
+#
+# GATED ON stock_take / upload (migration 164): inventory_manager and admin. Not
+# `create`: the stock_take role posts adjustments on its own floors, whereas this
+# replaces the whole cold storage position in one go.
+
+def _cold_failure(exc: cold_report_load.ColdReportError) -> HTTPException:
+    return HTTPException(exc.status, detail={
+        "error": exc.code, "message": exc.message, "details": exc.details})
+
+
+class ColdReportApply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=32, max_length=32)
+
+
+@router.post("/cold-report/preview")
+async def cold_report_preview(
+    request: Request,
+    file: UploadFile = File(...),
+    user: AuthUser = Depends(require_permission("stock_take", action="upload")),
+) -> dict[str, Any]:
+    """Read the report and load it in a transaction that is rolled back: what
+    would be written, per store against the last load, and what is left out.
+    Writes nothing. Returns a token for /cold-report/apply."""
+    data = await file.read(cold_report_upload.MAX_BYTES + 1)
+    try:
+        return await cold_report_upload.preview(
+            request.app.state.db_pool, data, file.filename or "report.xlsx",
+            uploaded_by=_actor(user), user_id=getattr(user, "user_id", None))
+    except cold_report_load.ColdReportError as exc:
+        raise _cold_failure(exc) from exc
+    except asyncpg.PostgresError as exc:
+        raise _db_failure(exc, "cold_report_preview", file=file.filename, actor=_actor(user)) from exc
+
+
+@router.post("/cold-report/apply")
+async def cold_report_apply(
+    request: Request,
+    body: ColdReportApply = Body(...),
+    user: AuthUser = Depends(require_permission("stock_take", action="upload")),
+) -> dict[str, Any]:
+    """Load a previewed report into Stock Take, then send the stock summary mail.
+    The mail's outcome is in `mail`; the stock is in either way."""
+    try:
+        return await cold_report_upload.apply(
+            request.app.state.db_pool, request.app.state.settings, body.token,
+            uploaded_by=_actor(user), user_id=getattr(user, "user_id", None))
+    except cold_report_load.ColdReportError as exc:
+        raise _cold_failure(exc) from exc
+    except asyncpg.PostgresError as exc:
+        raise _db_failure(exc, "cold_report_apply", token=body.token, actor=_actor(user)) from exc
+
+
+@router.post("/cold-report/{entry_id}/mail")
+async def cold_report_resend_mail(
+    request: Request,
+    entry_id: str,
+    user: AuthUser = Depends(require_permission("stock_take", action="upload")),
+) -> dict[str, Any]:
+    """Send the stock summary mail again for a day loaded through the upload."""
+    try:
+        return await cold_report_upload.resend(
+            request.app.state.db_pool, request.app.state.settings, entry_id, by=_actor(user))
+    except cold_report_load.ColdReportError as exc:
+        raise _cold_failure(exc) from exc
+
+
+@router.get("/cold-report/history")
+async def cold_report_history(
+    request: Request,
+    limit: int = Query(30, ge=1, le=200),
+    user: AuthUser = Depends(require_permission("stock_take", action="upload")),
+) -> dict[str, Any]:
+    """The cold storage loads in Stock Take, newest first: who uploaded each and
+    whether its mail went (loads made by script show as not uploaded)."""
+    return {"loads": await cold_report_upload.history(request.app.state.db_pool, limit)}

@@ -45,6 +45,14 @@ EXPECTED = {
     # nobody both reports a floor's check and approves it.
     "/api/v1/stock-take/floor-checks":        {"GET": "view", "POST": "create"},
     "/api/v1/stock-take/floor-checks/{check_id}/decision": {"POST": "approve"},
+    # The cold storage report upload (migration 164). Every step, the list
+    # included, on `upload`: inventory_manager and admin only. Not `create` -- the
+    # stock_take role posts on its own floors and must not replace the whole cold
+    # storage position -- and not `approve`, which is the floor-check sign-off.
+    "/api/v1/stock-take/cold-report/preview":          {"POST": "upload"},
+    "/api/v1/stock-take/cold-report/apply":            {"POST": "upload"},
+    "/api/v1/stock-take/cold-report/{entry_id}/mail":  {"POST": "upload"},
+    "/api/v1/stock-take/cold-report/history":          {"GET": "upload"},
 }
 
 
@@ -101,7 +109,7 @@ def test_route_requires_the_stock_take_permission(route):
 def test_reads_and_writes_are_not_the_same_permission():
     """Posting, exporting and signing off are each reachable on their own."""
     actions = {a for r in ROUTES if (p := _permission_of(r)) for a in (p[1],)}
-    assert actions == {"view", "create", "export", "verify", "approve"}, actions
+    assert actions == {"view", "create", "export", "verify", "approve", "upload"}, actions
 
 
 def test_posting_and_verifying_are_different_actions():
@@ -136,3 +144,12 @@ def test_reporting_a_floor_check_and_approving_it_are_different_actions():
     report = _permission_of(_by_path("/api/v1/stock-take/floor-checks", "POST"))
     decide = _permission_of(_by_path("/api/v1/stock-take/floor-checks/{check_id}/decision", "POST"))
     assert report == ("stock_take", "create") and decide == ("stock_take", "approve")
+
+
+def test_the_cold_report_upload_is_its_own_permission():
+    """Loading the cold storage report replaces every cold store's stock and mails
+    the summary out: not something posting rights or the floor-check sign-off
+    should carry with them."""
+    for path, method in [("/api/v1/stock-take/cold-report/preview", "POST"),
+                         ("/api/v1/stock-take/cold-report/apply", "POST")]:
+        assert _permission_of(_by_path(path, method)) == ("stock_take", "upload")
