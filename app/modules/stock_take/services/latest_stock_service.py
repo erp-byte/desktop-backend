@@ -467,9 +467,13 @@ def _stock_sql(*, as_of: Optional[str], adjusted_only: bool, by_place: bool,
                         %(entry_day)s                          AS count_day,
                         MIN(BTRIM(floor_name))                 AS fl_name,
                         MIN(item_name)                         AS item_name,
-                        MIN(item_type)                         AS item_type,
-                        MIN(item_category)                     AS item_category,
-                        MIN(item_subcategory)                  AS item_subcategory,
+                        -- NULLIF: a blank is "not recorded", not a value. MIN
+                        -- sorts '' before every word, so one row posted without a
+                        -- group used to blank the whole line's group -- and the
+                        -- adjust screen then sent that blank back and was refused.
+                        MIN(NULLIF(BTRIM(item_type), ''))        AS item_type,
+                        MIN(NULLIF(BTRIM(item_category), ''))    AS item_category,
+                        MIN(NULLIF(BTRIM(item_subcategory), '')) AS item_subcategory,
                         COALESCE(SUM(total_quantity), 0)       AS q,
                         COALESCE(SUM(total_weight), 0)         AS w,
                         COUNT(*)::bigint                       AS n
@@ -527,9 +531,11 @@ def _stock_sql(*, as_of: Optional[str], adjusted_only: bool, by_place: bool,
                  SELECT UPPER(BTRIM(item_name))                       AS k_item,
                         COALESCE(stock_type, 'Fresh Stock')           AS k_stock,%(t_keys)s
                         MIN(item_name)                                AS item_name,
-                        MIN(material_type)                            AS item_type,
-                        MIN(item_category)                            AS item_category,
-                        MIN(item_subcategory)                         AS item_subcategory,
+                        -- Blanks skipped, as in place_day: Stores' issue postings
+                        -- before 29 Dec 2026 carry no group or sub-group.
+                        MIN(NULLIF(BTRIM(material_type), ''))         AS item_type,
+                        MIN(NULLIF(BTRIM(item_category), ''))         AS item_category,
+                        MIN(NULLIF(BTRIM(item_subcategory), ''))      AS item_subcategory,
                         COALESCE(SUM(CASE WHEN operation = 'ADDITION'
                                           THEN qty_kg ELSE -qty_kg END), 0)   AS net_kg,
                         COALESCE(SUM(CASE WHEN operation = 'ADDITION'

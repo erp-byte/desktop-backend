@@ -166,9 +166,13 @@ class TransactionCreate(BaseModel):
     item_name: str = Field(min_length=1, max_length=255)
     sku_id: Optional[int] = None
     is_new_article: bool = False
-    material_type: str = Field(min_length=1, max_length=100)
-    item_category: str = Field(min_length=1, max_length=255)
-    item_subcategory: str = Field(min_length=1, max_length=255)
+    # May be blank: the server then takes all three from the article master
+    # (transactions_service.article_classification) and refuses with a 400 that
+    # names the article when nothing knows them. A blank here used to be a bare
+    # 422 "Request body failed validation" on the adjust screen.
+    material_type: str = Field(max_length=100)
+    item_category: str = Field(max_length=255)
+    item_subcategory: str = Field(max_length=255)
     stock_type: str = "Fresh Stock"
     # Both operator-entered and stored as given; no derivation is enforced
     # between them (see the table comment in 098_stocktake_transactions.sql).
@@ -578,6 +582,7 @@ async def create_transaction(
                     conn, payload,
                     warehouse=warehouse, location=location,
                     created_by=_actor(user), created_by_user_id=getattr(user, "user_id", None),
+                    require_classified=True,
                 )
             except ValueError as exc:
                 raise HTTPException(400, detail={

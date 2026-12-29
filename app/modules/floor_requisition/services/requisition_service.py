@@ -445,6 +445,12 @@ async def _reduce_stock_on_issue(conn, user, req: dict[str, Any]) -> dict[str, A
 
     The ledger stores units and kg both above zero; an issue is one movement, so
     units is 1.
+
+    No group or sub-group is sent, and the request's item_type is the BOM's role
+    (RM / PM), not the article's type: create_transaction takes all three from the
+    article master, so the posting matches the stock line it comes off. Postings
+    made before 29 Dec 2026 lacked them, and that blank group made the line's own
+    + / - on the adjust screen fail validation.
     """
     from app.modules.purchase.services.stock_take_sync import place_label, stock_take_place
     from app.modules.stock_take.services import transactions_service

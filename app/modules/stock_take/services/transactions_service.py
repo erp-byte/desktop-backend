@@ -100,6 +100,56 @@ ENTRY_GROUP_SELECT = ", ".join(
     f"{expr} AS {alias}" for expr, alias in zip(ENTRY_GROUP_KEY, _GROUP_ALIASES))
 
 
+#: An article's type / group / sub-group, in the order a posting carries them.
+CLASS_FIELDS = ("material_type", "item_category", "item_subcategory")
+
+_COMPLETE = ("NULLIF(BTRIM({t}), '') IS NOT NULL AND NULLIF(BTRIM({g}), '') IS NOT NULL "
+             "AND NULLIF(BTRIM({s}), '') IS NOT NULL")
+
+#: The article master. LIMIT 2 because only a single answer is used: 25 names
+#: there carry two different classifications, and picking one of those would be
+#: a guess.
+_CATALOGUE_CLASS_SQL = (
+    "SELECT DISTINCT BTRIM(item_type) AS material_type, BTRIM(item_group) AS item_category, "
+    "BTRIM(sub_group) AS item_subcategory FROM all_sku "
+    "WHERE UPPER(BTRIM(particulars)) = $1 AND "
+    + _COMPLETE.format(t="item_type", g="item_group", s="sub_group") + " LIMIT 2")
+
+#: Else how the article was last posted, then last counted, with all three set.
+_LEDGER_CLASS_SQL = (
+    "SELECT BTRIM(material_type) AS material_type, BTRIM(item_category) AS item_category, "
+    "BTRIM(item_subcategory) AS item_subcategory FROM stocktake_transactions "
+    "WHERE UPPER(BTRIM(item_name)) = $1 AND "
+    + _COMPLETE.format(t="material_type", g="item_category", s="item_subcategory")
+    + " ORDER BY txn_id DESC LIMIT 1")
+_ENTRY_CLASS_SQL = (
+    "SELECT BTRIM(item_type) AS material_type, BTRIM(item_category) AS item_category, "
+    f"BTRIM(item_subcategory) AS item_subcategory FROM {ENTRIES_TABLE} "
+    "WHERE UPPER(BTRIM(item_name)) = $1 AND "
+    + _COMPLETE.format(t="item_type", g="item_category", s="item_subcategory")
+    + " ORDER BY created_at DESC NULLS LAST LIMIT 1")
+
+
+async def article_classification(conn: asyncpg.Connection, item_name: Optional[str]) -> Optional[dict[str, str]]:
+    """The article's type, group and sub-group, all three, or None if nothing knows them.
+
+    The article master (all_sku) when it has exactly one classification for the
+    name; otherwise the newest posting, then the newest count, that recorded all
+    three. Matched on UPPER(BTRIM(name)), the identity Stock Take uses everywhere.
+    """
+    key = _norm(item_name)
+    if not key:
+        return None
+    rows = await conn.fetch(_CATALOGUE_CLASS_SQL, key)
+    if len(rows) == 1:
+        return {f: rows[0][f] for f in CLASS_FIELDS}
+    for sql in (_LEDGER_CLASS_SQL, _ENTRY_CLASS_SQL):
+        row = await conn.fetchrow(sql, key)
+        if row is not None:
+            return {f: row[f] for f in CLASS_FIELDS}
+    return None
+
+
 class ScopeError(Exception):
     """Caller may not act on the requested warehouse/floor."""
 
@@ -353,13 +403,20 @@ async def current_balance(
 
 async def create_transaction(
     conn: asyncpg.Connection, payload: dict[str, Any], *, warehouse: str, location: str,
-    created_by: str, created_by_user_id: Optional[int],
+    created_by: str, created_by_user_id: Optional[int], require_classified: bool = False,
 ) -> dict[str, Any]:
     """Insert one ledger row and return it, with the balance it was posted against.
 
     Caller supplies an open transaction: the balance read and the insert must see
     the same snapshot, otherwise the warning reported back describes a state that
     no longer exists.
+
+    TYPE, GROUP AND SUB-GROUP. When any of the three comes in blank, all three are
+    taken from article_classification, so one posting never mixes two sources. A
+    stock line shows what its rows recorded, and a line that had been posted to
+    without a group sent that blank back from the adjust screen.
+    require_classified (the console endpoint) refuses with a ValueError when
+    nothing knows them; the other callers post whatever they have, as before.
     """
     operation = str(payload.get("operation", "")).upper()
     if operation not in OPERATIONS:
@@ -411,6 +468,16 @@ async def create_transaction(
         "created_by": created_by,
         "created_by_user_id": created_by_user_id,
     }
+    if not all(values[f] for f in CLASS_FIELDS):
+        known = await article_classification(conn, item_name)
+        if known is not None:
+            values.update(known)
+        elif require_classified:
+            missing = [label for f, label in zip(CLASS_FIELDS, ("type", "group", "sub-group"))
+                       if not values[f]]
+            raise ValueError(
+                f"{item_name} has no {' / '.join(missing)} in the article master, so it "
+                "cannot be posted. Ask an administrator to fill it in on the article first.")
 
     placeholders = ", ".join(f"${i}" for i in range(1, len(_INSERT_COLS) + 1))
     row = await conn.fetchrow(
