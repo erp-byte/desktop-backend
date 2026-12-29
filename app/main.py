@@ -46,6 +46,7 @@ from app.modules.bom.router import router as bom_router
 from app.modules.stock_take.router import router as stock_take_router
 from app.modules.floor_requisition.router import router as floor_requisition_router
 from app.modules.outward.router import router as outward_router
+from app.modules.projections.router import router as projections_router
 from app.modules.so.services.item_matcher import load_master_items
 from app.modules.production.services.master_ingest import run_master_ingest
 
@@ -205,6 +206,7 @@ app.include_router(bom_router)
 app.include_router(stock_take_router)
 app.include_router(floor_requisition_router)
 app.include_router(outward_router)
+app.include_router(projections_router)
 app.include_router(webhook_router)
 app.include_router(ws_router)
 

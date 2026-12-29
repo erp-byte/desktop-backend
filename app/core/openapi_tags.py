@@ -41,6 +41,7 @@ MODULES: dict[str, str] = {
     "customer-returns": "Customer Returns",
     "packing-details": "Packing Details",
     "outward": "Outward",
+    "projections": "Projections",
     "lookups": "Lookups",
     "webhooks": "Webhooks",
     "ws": "WebSocket",
@@ -53,7 +54,7 @@ MODULE_ORDER: list[str] = [
     "qc", "ncr",
     "production", "amendments",
     "transfer", "job-work", "cold-storage",
-    "sample", "vendors", "customer-returns", "packing-details", "outward",
+    "sample", "vendors", "customer-returns", "packing-details", "outward", "projections",
     "webhooks", "ws",
 ]
 

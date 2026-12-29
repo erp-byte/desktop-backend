@@ -50,6 +50,9 @@ STARTUP_MIGRATIONS: tuple[str, ...] = (
     # floor requisition issue, logged in stocktake_duplicate_issue_fix.
     # Preview first: scripts/preview_duplicate_issue_fix.py.
     "165_stock_take_duplicate_issue_reversal.sql",
+    # 29 Dec 2026: the Projections module: the projection table, the
+    # projections.{view,create,edit,delete} permissions and the `projections` role.
+    "166_projections.sql",
 )
 
 #: Taken inside each file's transaction: one worker at a time. 'MIGR'.
