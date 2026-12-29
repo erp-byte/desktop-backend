@@ -326,7 +326,9 @@ def _empty(page: int, page_size: int, applied: dict[str, Any], sort: dict[str, s
                    "counted_weight": 0.0, "net_adjustment_kg": 0.0, "transactions": 0,
                    "oldest_counted_date": None, "newest_counted_date": None,
                    "stale_items": 0, "never_counted_items": 0,
-                   "off_grade_weight": 0.0, "off_grade_items": 0},
+                   "off_grade_weight": 0.0, "off_grade_items": 0,
+                   "on_hand_weight": 0.0, "off_grade_on_hand_weight": 0.0,
+                   "below_zero_weight": 0.0, "below_zero_items": 0},
         "pagination": {"page": page, "page_size": page_size, "total": 0, "total_pages": 0},
         "sort": sort,
         "filters": applied,
@@ -687,7 +689,21 @@ async def fetch_latest_stock(
                COALESCE(SUM(total_weight) FILTER (
                    WHERE k_stock = 'Off Grade/Rejection'), 0)         AS off_grade_weight,
                COUNT(*) FILTER (WHERE k_stock = 'Off Grade/Rejection')::bigint
-                                                                      AS off_grade_items
+                                                                      AS off_grade_items,
+               -- A line below zero is a posting error (issued twice, or issued
+               -- before its receipt was entered), not stock. Summed signed, it
+               -- cancels real stock on other lines: W202 Store on 24 Dec 2026
+               -- read 202.20 kg net of +2,271.72 on 27 lines and -2,069.52 on 7.
+               -- So the stock on hand counts such a line as nil, and the lines
+               -- below zero are reported beside it rather than netted into it.
+               COALESCE(SUM(total_weight) FILTER (WHERE total_weight > 0), 0)
+                                                                      AS on_hand_weight,
+               COALESCE(SUM(total_weight) FILTER (
+                   WHERE total_weight > 0
+                     AND k_stock = 'Off Grade/Rejection'), 0)         AS off_grade_on_hand_weight,
+               COALESCE(SUM(total_weight) FILTER (WHERE total_weight < 0), 0)
+                                                                      AS below_zero_weight,
+               COUNT(*) FILTER (WHERE total_weight < 0)::bigint       AS below_zero_items
           FROM merged
         """,
         *all_params,
@@ -774,6 +790,13 @@ async def fetch_latest_stock(
             "off_grade_weight": float(totals["off_grade_weight"] or 0),
             "off_grade_items": int(totals["off_grade_items"] or 0),
             "never_counted_items": int(totals["never_counted_items"] or 0),
+            # total_weight stays the signed net (the download and the summary
+            # mail add up the same way); these say how much of it is real stock
+            # and how much is lines below zero pulling it down.
+            "on_hand_weight": float(totals["on_hand_weight"] or 0),
+            "off_grade_on_hand_weight": float(totals["off_grade_on_hand_weight"] or 0),
+            "below_zero_weight": float(totals["below_zero_weight"] or 0),
+            "below_zero_items": int(totals["below_zero_items"] or 0),
         },
         "pagination": {
             "page": page,
