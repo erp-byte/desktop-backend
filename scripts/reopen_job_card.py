@@ -7,9 +7,9 @@ on it, and then press Complete again.
 What it changes, on job_card_v2 only:
     status          completed -> in_progress
     end_time        cleared (Complete stamps it again)
-    total_time_min  cleared when the card has no shift log, so completing it
-                    again counts the time from the start; kept when it comes
-                    from the shift log
+    total_time_min  reset to 0 when the card has no shift log (the column is
+                    NOT NULL), so completing it again counts the time from the
+                    start; kept when it comes from the shift log
 and it brings the plan line's status up to date (it stays in progress).
 
 What it leaves alone: batches, outputs, accounting, sign-offs, and what was
@@ -67,7 +67,7 @@ LINE_STATUS_SQL = "SELECT status FROM production_plan_line_v2 WHERE plan_line_id
 REOPEN_SQL = """UPDATE job_card_v2
    SET status         = 'in_progress',
        end_time       = NULL,
-       total_time_min = CASE WHEN $2::bool THEN NULL ELSE total_time_min END
+       total_time_min = CASE WHEN $2::bool THEN 0 ELSE total_time_min END
  WHERE job_card_id = $1
    AND status = 'completed'
 RETURNING status, end_time, total_time_min
@@ -177,7 +177,7 @@ def describe(out: dict, *, applied: bool) -> str:
     c, b, a = out["card"], out["before"], out["after"]
     head = " · ".join(str(x) for x in (c["process_name"], c["fg_sku_name"], c["customer_name"]) if x)
     time_after = ("kept (from the shift log)" if out["has_shift_log"]
-                  else "cleared (counted again from the start when it is completed again)")
+                  else "0 (counted again from the start when it is completed again)")
     lines = [
         f"Job card {c['job_card_id']} ({c['job_card_number']}) · {head}",
         f"  status         {b['status']} -> {a['status']}",

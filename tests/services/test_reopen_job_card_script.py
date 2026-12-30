@@ -76,10 +76,15 @@ class FakeConn:
             c = self._find("job_card_id", args[0])
             if c is None or c["status"] != "completed":
                 return None
+            # job_card_v2.total_time_min is NOT NULL DEFAULT 0 (017_job_card_v2.sql).
+            # The UPDATE's CASE: when $2 (no shift log) the time is reset.
+            reset_to = None if "THEN NULL" in sql else 0
+            new_time = reset_to if args[1] else c["total_time_min"]
+            if new_time is None:
+                raise AssertionError('null value in column "total_time_min" violates not-null constraint')
             c["status"] = "in_progress"
             c["end_time"] = None
-            if args[1]:
-                c["total_time_min"] = None
+            c["total_time_min"] = new_time
             return {"status": c["status"], "end_time": c["end_time"],
                     "total_time_min": c["total_time_min"]}
         raise AssertionError(f"unexpected fetchrow: {sql}")
@@ -127,10 +132,12 @@ def test_reopens_a_completed_card_so_anyone_can_open_a_batch():
     assert finished_card_refusal(64653081, c["status"], closing=False, is_admin=False) is None
 
 
-def test_clears_total_time_when_no_shift_log_so_completing_again_recounts_it():
+def test_resets_total_time_to_zero_when_no_shift_log_so_completing_again_recounts_it():
     c = card()
     run(reopen_job_card.reopen(FakeConn([c], shift_rows=0), "64653081"))
-    assert c["total_time_min"] is None
+    # 0, not NULL: the column is NOT NULL, and Complete recounts from the
+    # start when it finds 0 (use_fallback in complete_job_card).
+    assert c["total_time_min"] == 0
 
 
 def test_keeps_total_time_when_shift_segments_exist():
