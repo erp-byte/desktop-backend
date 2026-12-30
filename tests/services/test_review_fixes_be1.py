@@ -246,7 +246,8 @@ def test_the_open_batch_route_says_whether_the_user_is_an_admin(monkeypatch):
         return {"opened": True, "batch": {}}
     monkeypatch.setattr(batch_svc, "open_batch", _open)
     for user in (ADMIN, _user()):
-        run(R.batch_open_v2(_req(_Script()), CARD, None, user=user))
+        # The projection wait probe (projection_orders): this card's order isn't waiting.
+        run(R.batch_open_v2(_req(_Script(rows={"plan_line_so_link": None})), CARD, None, user=user))
     assert seen == [True, False]
 
 

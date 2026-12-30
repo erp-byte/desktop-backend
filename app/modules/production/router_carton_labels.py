@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from app.modules.auth.middleware import AuthUser, require_permission
 from app.modules.production.services import carton_label_service as svc
+from app.modules.production.services import projection_orders
 
 router = APIRouter(prefix="/api/v1/production/carton-labels", tags=["Carton Labels"])
 
@@ -250,6 +251,11 @@ async def print_job_card_cartons(
     pool = request.app.state.db_pool
     async with pool.acquire() as conn, _master_installed():
         async with conn.transaction():
+            # A process order made against a projection prints no sticker
+            # until an SO is linked to it (design 4.5).
+            held = await projection_orders.waiting_refusal_for_card(conn, job_card_id)
+            if held:
+                raise HTTPException(409, detail=held)
             result = await svc.mint_cartons(
                 conn, job_card_id, count=body.count, packets=body.packets,
                 batch_no=body.batch_no, packed_on=body.packed_on, actor=_actor(user))

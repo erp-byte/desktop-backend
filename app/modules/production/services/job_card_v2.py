@@ -1577,7 +1577,11 @@ async def create_merged_process_run(
                    AND j.status NOT IN ('locked','unlocked')) AS jc_started,
                -- Any card, cancelled ones too: the DELETE below takes them all.
                EXISTS (SELECT 1 FROM job_card_v2 j
-                        WHERE j.plan_line_id = l.plan_line_id) AS has_cards
+                        WHERE j.plan_line_id = l.plan_line_id) AS has_cards,
+               -- Made against a projection: it joins only once an SO is linked.
+               l.projection_id,
+               EXISTS (SELECT 1 FROM plan_line_so_link k
+                        WHERE k.plan_line_id = l.plan_line_id) AS so_linked
         FROM production_plan_line_v2 l
         JOIN production_plan_v2 p ON p.plan_id = l.plan_id
         WHERE l.plan_line_id = ANY($1::int[])
@@ -1591,6 +1595,15 @@ async def create_merged_process_run(
     if cancelled:
         return {"error": "plan_closed",
                 "message": f"Plan {', '.join(map(str, cancelled))} is cancelled; its articles can't be merged."}
+    # A process order made against a projection keeps its own cards until an SO
+    # is linked to it (design 4.5a).
+    waiting = [r for r in rows if r.get("projection_id") is not None and not r.get("so_linked")]
+    if waiting:
+        names = ", ".join((r["fg_sku_name"] or "").strip() or f"Line {r['plan_line_id']}"
+                          for r in waiting)
+        return {"error": "projection_not_linked",
+                "message": (f"{names} was made against a projection and has no SO yet, so it "
+                            "can't join a merged process run. Link it to an SO on SO Creation first.")}
     by_line = {r["plan_line_id"]: r for r in rows}
     loc = {(r["factory"], r["entity"], r["floor1"]) for r in rows}
     if len(loc) != 1 or any(k is None for k in next(iter(loc))):
@@ -3312,7 +3325,8 @@ async def consolidate_plan_lines_for_merge(conn, primary_line_id: int,
     rows = await conn.fetch(
         """
         SELECT plan_line_id, plan_id, fg_sku_name, bom_id, customer_name,
-               planned_qty_kg, planned_qty_units, linked_so_fulfillment_ids
+               planned_qty_kg, planned_qty_units, linked_so_fulfillment_ids,
+               projection_id
         FROM production_plan_line_v2
         WHERE plan_line_id = ANY($1)
         """,
@@ -3322,6 +3336,11 @@ async def consolidate_plan_lines_for_merge(conn, primary_line_id: int,
     primary = by_id.get(primary_line_id)
     if primary is None or any(m not in by_id for m in merge_line_ids):
         return {"error": "line_not_found", "message": "A plan line to merge was not found"}
+    # Design 4.5a: a projection order keeps its own chain, linked or not.
+    if any(r.get("projection_id") is not None for r in rows):
+        return {"error": "merge_conflict",
+                "message": ("A process order made against a projection keeps its own job cards. "
+                            "It can't be merged with another line.")}
 
     pname = (primary["fg_sku_name"] or "").strip().lower()
     for m in merge_line_ids:
@@ -6587,6 +6606,9 @@ async def get_job_card(conn, job_card_id: int) -> dict | None:
     remaining_to_send = 0.0 if (h.get("output_kind") or "").upper() == 'FG' else kg_left_to_send(
         sum(_accf(r["output_qty_kg"]) for r in outputs), h.get("dispatched_to_next_kg"))
 
+    # Imported here, as this module imports its sibling services, to keep load order free.
+    from app.modules.production.services.projection_orders import waiting_for_line
+    wait_pid = await waiting_for_line(conn, h.get("plan_line_id"))
     return {
         # v2 native shape
         **h,
@@ -6646,4 +6668,7 @@ async def get_job_card(conn, job_card_id: int) -> dict | None:
             "SELECT COUNT(*) FROM job_card_v2 WHERE plan_line_id=$1 AND deleted_at IS NULL",
             h.get("plan_line_id"),
         ) if h.get("plan_line_id") else None,
+        # Made against a projection and no SO linked yet: the page shows the
+        # wait and keeps its sticker / Packing controls off (design 4.5).
+        "projection_wait": ({"projection_id": wait_pid} if wait_pid else None),
     }

@@ -23,6 +23,7 @@ from app.modules.production.schemas.job_card_edit import (
 from app.modules.production.services.response_filters import strip_cost_fields
 # Every route that creates a job card tells its floor — see _notify_new_job_cards.
 from app.modules.production.services import job_card_notify
+from app.modules.production.services import projection_orders
 # Every route that unlocks one tells the unlocked card's people — see _notify_unlocked_job_cards.
 from app.modules.production.services import job_card_unlock_notify
 from app.core.sites import scope_keys
@@ -7552,6 +7553,18 @@ async def save_output_lines_v2(
         raise HTTPException(status_code=400, detail={"error": result["error"], "message": result["message"]})
     return result
 
+
+async def _hold_if_waiting(conn, job_card_id: int, *, packing_only: bool = False) -> None:
+    """409 projection_not_linked while the card's process order was made against a
+    projection and has no SO linked yet (design 4.5): no sticker prints on any of
+    its cards, and its Packing card (packing_only) neither opens a batch nor
+    takes boxes in."""
+    held = await projection_orders.waiting_refusal_for_card(
+        conn, job_card_id, packing_only=packing_only)
+    if held:
+        raise HTTPException(status_code=409, detail=held)
+
+
 @router.post("/job-cards-v2/{job_card_id}/batches/open")
 async def batch_open_v2(
     request: Request,
@@ -7570,6 +7583,7 @@ async def batch_open_v2(
     body = body or BatchOpenRequest()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await _hold_if_waiting(conn, job_card_id, packing_only=True)
             result = await svc.open_batch(
                 conn,
                 job_card_id=job_card_id,
@@ -8952,6 +8966,7 @@ async def create_wip_boxes_endpoint(
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await _hold_if_waiting(conn, job_card_id)
             result = await create_wip_boxes(
                 conn, job_card_id,
                 [{**b.model_dump(),
@@ -9056,6 +9071,7 @@ async def scan_sfg_boxes_endpoint(
     scanned_by = getattr(user, "full_name", None) or getattr(user, "phone", None)
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await _hold_if_waiting(conn, job_card_id, packing_only=True)
             result = await scan_receive_sfg_box(
                 conn, job_card_id, body.box_ids, scanned_by=scanned_by
             )

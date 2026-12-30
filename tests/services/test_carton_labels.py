@@ -85,6 +85,8 @@ class Conn:
 
     async def fetchrow(self, sql, *args):
         self.calls.append((sql, args))
+        if "plan_line_so_link" in sql:      # projection_orders wait probe: not waiting
+            return None
         if "FROM job_card_v2" in sql:
             return self.jc
         if sql.startswith("INSERT INTO carton_label_master"):
