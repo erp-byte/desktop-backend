@@ -1088,6 +1088,7 @@ async def _apply_plan_field_change(conn, payload: dict) -> dict:
                     conn, plan_line_id, before["linked_so_fulfillment_ids"],
                     delta_kg=float(new_kg or 0) - float(before["planned_qty_kg"] or 0),
                     delta_units=float(new_units or 0) - float(before["planned_qty_units"] or 0),
+                    new_kg=float(new_kg or 0), new_units=float(new_units or 0),
                 )
             except so_reservation.OverAllocation as exc:
                 return {"error": "over_allocation", "plan_line_id": plan_line_id,

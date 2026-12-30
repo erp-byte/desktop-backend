@@ -13,6 +13,11 @@ row has reserved less the qty of the other live single-row lines on it. On RDS
 (2026-10-24) that adds up exactly to the line's qty for all 37 such lines, and no
 row is shared by two of them. Giving back used to take the line's WHOLE qty off
 EVERY row it named.
+
+A line made against a projection (projection_orders, migration 167) is the
+exception: it holds only what Link SO moved onto its rows, recorded row by row
+in plan_line_so_link. move / release hand such a line to projection_orders, and
+what other lines hold on a row counts those link rows, not the line's qty.
 """
 from __future__ import annotations
 
@@ -63,7 +68,9 @@ def split_reserve(amount, room: list) -> dict | None:
 
 
 # Each named row with what it has reserved and has left, and the qty the OTHER
-# live single-row lines hold on it ($2 = the line being moved; NULL on create).
+# live lines hold on it ($2 = the line being moved; NULL on create): the
+# single-row SO lines' whole qty, plus what projection lines have linked there
+# (plan_line_so_link) — a projection line holds only that, never its whole qty.
 _ROWS_SQL = """
 SELECT sf.so_fulfillment_id AS fid,
        sf.planned_qty_kg, sf.planned_qty_units,
@@ -73,15 +80,31 @@ SELECT sf.so_fulfillment_id AS fid,
                    JOIN production_plan_v2 p ON p.plan_id = l.plan_id
                   WHERE p.status <> 'cancelled'
                     AND l.plan_line_id IS DISTINCT FROM $2::bigint
+                    AND l.projection_id IS NULL
                     AND cardinality(l.linked_so_fulfillment_ids) = 1
-                    AND l.linked_so_fulfillment_ids[1] = sf.so_fulfillment_id), 0) AS others_kg,
+                    AND l.linked_so_fulfillment_ids[1] = sf.so_fulfillment_id), 0)
+     + COALESCE((SELECT SUM(k.qty_kg)
+                   FROM plan_line_so_link k
+                   JOIN production_plan_line_v2 kl ON kl.plan_line_id = k.plan_line_id
+                   JOIN production_plan_v2 kp ON kp.plan_id = kl.plan_id
+                  WHERE k.so_fulfillment_id = sf.so_fulfillment_id
+                    AND kp.status <> 'cancelled'
+                    AND k.plan_line_id IS DISTINCT FROM $2::bigint), 0) AS others_kg,
        COALESCE((SELECT SUM(l.planned_qty_units)
                    FROM production_plan_line_v2 l
                    JOIN production_plan_v2 p ON p.plan_id = l.plan_id
                   WHERE p.status <> 'cancelled'
                     AND l.plan_line_id IS DISTINCT FROM $2::bigint
+                    AND l.projection_id IS NULL
                     AND cardinality(l.linked_so_fulfillment_ids) = 1
-                    AND l.linked_so_fulfillment_ids[1] = sf.so_fulfillment_id), 0) AS others_units
+                    AND l.linked_so_fulfillment_ids[1] = sf.so_fulfillment_id), 0)
+     + COALESCE((SELECT SUM(k.qty_units)
+                   FROM plan_line_so_link k
+                   JOIN production_plan_line_v2 kl ON kl.plan_line_id = k.plan_line_id
+                   JOIN production_plan_v2 kp ON kp.plan_id = kl.plan_id
+                  WHERE k.so_fulfillment_id = sf.so_fulfillment_id
+                    AND kp.status <> 'cancelled'
+                    AND k.plan_line_id IS DISTINCT FROM $2::bigint), 0) AS others_units
   FROM so_fulfillment_v2 sf
  WHERE sf.so_fulfillment_id = ANY($1::bigint[])
    FOR UPDATE OF sf
@@ -140,9 +163,24 @@ async def reserve(conn, fids, *, kg, units) -> dict:
     return parts
 
 
+async def _projection_of(conn, plan_line_id):
+    from app.modules.production.services import projection_orders
+    return await projection_orders.projection_of_line(conn, plan_line_id)
+
+
 async def release(conn, plan_line_id, fids, *, kg, units) -> dict:
     """Give back kg / units a line holds on its SO rows (a cancel, or less qty).
-    Returns {row: (kg, units)} — what each row is asked to give back."""
+    Returns {row: (kg, units)} — what each row is asked to give back.
+
+    A projection line gives back exactly what it has linked, whatever kg /
+    units say (it is only ever released whole: its plan cancelled or deleted)."""
+    if await _projection_of(conn, plan_line_id) is not None:
+        from app.modules.production.services import projection_orders
+        return await projection_orders.release_line(conn, plan_line_id)
+    return await _release_rows(conn, plan_line_id, fids, kg=kg, units=units)
+
+
+async def _release_rows(conn, plan_line_id, fids, *, kg, units) -> dict:
     fids = _ids(fids)
     kg, units = max(0.0, float(kg or 0)), max(0.0, float(units or 0))
     if not fids or (kg < _STEP and units < _STEP):
@@ -171,11 +209,25 @@ async def release(conn, plan_line_id, fids, *, kg, units) -> dict:
     return parts
 
 
-async def move(conn, plan_line_id, fids, *, delta_kg, delta_units) -> dict:
-    """Move what a line holds by its qty change (signed; kg and units apart)."""
+async def move(conn, plan_line_id, fids, *, delta_kg, delta_units,
+               new_kg=None, new_units=None) -> dict:
+    """Move what a line holds by its qty change (signed; kg and units apart).
+
+    new_kg / new_units: the line's qty after the change. A projection line
+    needs them (projection_orders.resize_line: more kg is more of the
+    projection, less comes off the unlinked part first); without them it
+    raises ValueError rather than guess."""
     dk, du = float(delta_kg or 0), float(delta_units or 0)
+    pid = await _projection_of(conn, plan_line_id)
+    if pid is not None:
+        if new_kg is None or new_units is None:
+            raise ValueError(f"plan line {plan_line_id} is a projection line: new qty required")
+        from app.modules.production.services import projection_orders
+        out = await projection_orders.resize_line(conn, plan_line_id, pid, new_kg=new_kg,
+                                                  new_units=new_units, delta_kg=dk)
+        return {"reserved": {}, "released": out["released"]}
     taken = await reserve(conn, fids, kg=max(dk, 0.0), units=max(du, 0.0))
-    given = await release(conn, plan_line_id, fids, kg=max(-dk, 0.0), units=max(-du, 0.0))
+    given = await _release_rows(conn, plan_line_id, fids, kg=max(-dk, 0.0), units=max(-du, 0.0))
     return {"reserved": taken, "released": given}
 
 

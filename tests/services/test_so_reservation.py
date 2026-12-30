@@ -32,6 +32,12 @@ class _Conn:
         # The database hands rows back in its own order, not the line's.
         return [{"fid": f, **self.rows[f]} for f in reversed(fids) if f in self.rows]
 
+    async def fetchval(self, sql, *args):
+        # move / release first ask whether the line was made against a
+        # projection (projection_orders); these are all SO lines.
+        assert "SELECT projection_id FROM production_plan_line_v2" in " ".join(sql.split())
+        return None
+
     async def execute(self, sql, *args):
         s = " ".join(sql.split())
         assert s.startswith("UPDATE so_fulfillment_v2")

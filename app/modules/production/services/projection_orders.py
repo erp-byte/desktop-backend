@@ -369,3 +369,69 @@ async def link_so(conn, plan_line_id: int, fids, *, actor: str | None,
         "unlinked_units": round(max(0.0, unlinked_u - taken_u), 3),
         "customer_name": customer,
     }
+
+
+# ── Qty changes and cancel (so_reservation hands projection lines here) ───
+
+async def _give_back(conn, plan_line_id, gives: dict) -> None:
+    """Take `gives` {row: (kg, pcs)} off the SO rows and off the line's link
+    rows; drop link rows left holding nothing."""
+    for f, (k, u) in gives.items():
+        # GREATEST(0, ...): a row some earlier bug left holding less never goes negative.
+        await conn.execute(
+            """
+            UPDATE so_fulfillment_v2
+               SET planned_qty_kg    = GREATEST(0, planned_qty_kg    - $1),
+                   planned_qty_units = GREATEST(0, planned_qty_units - $2)
+             WHERE so_fulfillment_id = $3
+            """,
+            k, u, f,
+        )
+        await conn.execute(
+            """
+            UPDATE plan_line_so_link
+               SET qty_kg    = GREATEST(0, qty_kg    - $3),
+                   qty_units = GREATEST(0, qty_units - $4)
+             WHERE plan_line_id = $1 AND so_fulfillment_id = $2
+            """,
+            plan_line_id, f, k, u,
+        )
+    if gives:
+        await conn.execute(
+            "DELETE FROM plan_line_so_link WHERE plan_line_id = $1 "
+            "AND qty_kg < 0.0005 AND qty_units < 0.0005",
+            plan_line_id,
+        )
+
+
+async def resize_line(conn, plan_line_id, projection_id, *, new_kg, new_units,
+                      delta_kg: float = 0.0) -> dict:
+    """A projection line's qty is changing to (new_kg, new_units).
+
+    More kg is more of the projection: refused (ProjectionOverOrder) when the
+    projection hasn't it left. Less comes off the unlinked part first; only
+    what goes below the linked kg / pcs is given back to the SO rows, in
+    proportion to what each holds. The SO's own ordered qty never changes.
+    Returns {"released": {row: (kg, pcs)}}."""
+    if _f(delta_kg) > _STEP:
+        row = await conn.fetchrow(_PROJECTION_SQL, projection_id, plan_line_id)
+        if row is None or row["deleted_at"] is not None:
+            raise ProjectionOverOrder(
+                f"Projection {projection_id} was deleted, so this order can't grow.")
+        left = round(_f(row["quantity_kg"]) - _f(row["ordered_kg"]), 3)
+        if round(_f(new_kg), 3) > left + _STEP:
+            raise ProjectionOverOrder(
+                f"Projection {projection_id} has {_kg(max(left, 0))} kg left for this order; "
+                f"{_kg(new_kg)} kg was asked for.")
+    gives = trim_links(await _links(conn, plan_line_id), new_kg=new_kg, new_units=new_units)
+    await _give_back(conn, plan_line_id, gives)
+    return {"released": gives}
+
+
+async def release_line(conn, plan_line_id) -> dict[int, tuple[float, float]]:
+    """A projection line's plan is cancelled or deleted: give back exactly what
+    it has linked (the unlinked part was never reserved) and drop its link
+    rows. Returns {row: (kg, pcs)} as so_reservation.release does."""
+    links = await _links(conn, plan_line_id)
+    await _give_back(conn, plan_line_id, links)
+    return links

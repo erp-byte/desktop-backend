@@ -662,6 +662,8 @@ async def update_plan_line(conn, plan_line_id: int, fields: dict) -> dict:
             conn, plan_line_id, before["linked_so_fulfillment_ids"],
             delta_kg=float(result["planned_qty_kg"] or 0) - float(before["planned_qty_kg"] or 0),
             delta_units=float(result["planned_qty_units"] or 0) - float(before["planned_qty_units"] or 0),
+            new_kg=float(result["planned_qty_kg"] or 0),
+            new_units=float(result["planned_qty_units"] or 0),
         )
     return {"updated": True, "line": _serialize_row(result)}
 

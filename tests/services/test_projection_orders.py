@@ -362,3 +362,113 @@ async def test_link_so_sets_customer_on_line_and_cards(no_revision_log):
     cards = conn.writes("UPDATE job_card_v2")
     assert cards[0][2] == (LINE, "Old Customer, HW Wellness, Big Basket")
     assert "deleted_at IS NULL" in cards[0][1]
+
+
+# ── qty changes and cancel on a projection line ──────────────────────────
+
+def _resize_conn(links, *, qty=440.0, ordered_other=300.0, pid_of_line=41000001):
+    return Conn([
+        ("fetchval", "SELECT projection_id FROM production_plan_line_v2", pid_of_line),
+        ("fetch", "FROM plan_line_so_link WHERE plan_line_id",
+         [{"so_fulfillment_id": f, "qty_kg": k, "qty_units": u} for f, (k, u) in links.items()]),
+        ("fetchrow", "FROM projection p", _projection(qty=qty, ordered=ordered_other)),
+    ])
+
+
+@pytest.mark.asyncio
+async def test_resize_line_up_checks_projection_room():
+    conn = _resize_conn({})
+    with pytest.raises(P.ProjectionOverOrder) as e:
+        await P.resize_line(conn, LINE, 41000001, new_kg=150, new_units=300, delta_kg=50)
+    assert "140 kg" in str(e.value)
+    # The other lines are counted without this one ($2 = the line).
+    proj = next(c for c in conn.calls if "FROM projection p" in c[1])
+    assert proj[2] == (41000001, LINE)
+    conn = _resize_conn({})
+    out = await P.resize_line(conn, LINE, 41000001, new_kg=140, new_units=300, delta_kg=40)
+    assert out == {"released": {}}
+    assert conn.writes("so_fulfillment_v2") == []
+
+
+@pytest.mark.asyncio
+async def test_resize_line_down_comes_off_unlinked_first():
+    # Planned 100, linked 60 on row 1: cut to 50 gives back 10 kg (and 100 pcs).
+    conn = _resize_conn({1: (60.0, 600.0)})
+    out = await P.resize_line(conn, LINE, 41000001, new_kg=50, new_units=500, delta_kg=-50)
+    assert out == {"released": {1: (10.0, 100.0)}}
+    give = conn.writes("UPDATE so_fulfillment_v2")
+    assert give[0][2] == (10.0, 100.0, 1) and "GREATEST(0, planned_qty_kg" in give[0][1]
+    assert conn.writes("UPDATE plan_line_so_link")[0][2] == (LINE, 1, 10.0, 100.0)
+    assert conn.writes("DELETE FROM plan_line_so_link")
+    # A cut needs no room on the projection.
+    assert not any("FROM projection p" in c[1] for c in conn.calls)
+
+
+@pytest.mark.asyncio
+async def test_resize_line_cut_within_unlinked_moves_nothing():
+    conn = _resize_conn({1: (60.0, 600.0)})
+    out = await P.resize_line(conn, LINE, 41000001, new_kg=80, new_units=800, delta_kg=-20)
+    assert out == {"released": {}}
+    assert conn.writes("so_fulfillment_v2") == []
+
+
+@pytest.mark.asyncio
+async def test_release_line_gives_back_exactly_the_links():
+    conn = _resize_conn({1: (30.0, 300.0), 2: (20.0, 200.0)})
+    parts = await P.release_line(conn, LINE)
+    assert parts == {1: (30.0, 300.0), 2: (20.0, 200.0)}
+    gives = conn.writes("UPDATE so_fulfillment_v2")
+    assert [g[2] for g in gives] == [(30.0, 300.0, 1), (20.0, 200.0, 2)]
+    assert conn.writes("DELETE FROM plan_line_so_link")[0][2] == (LINE,)
+
+
+@pytest.mark.asyncio
+async def test_move_without_new_qty_raises_for_projection_line():
+    conn = _resize_conn({})
+    with pytest.raises(ValueError, match="new qty required"):
+        await R.move(conn, LINE, [], delta_kg=10, delta_units=0)
+
+
+@pytest.mark.asyncio
+async def test_move_hands_projection_line_to_resize():
+    conn = _resize_conn({1: (60.0, 600.0)})
+    out = await R.move(conn, LINE, [1], delta_kg=-50, delta_units=-500, new_kg=50, new_units=500)
+    assert out == {"reserved": {}, "released": {1: (10.0, 100.0)}}
+    assert not any("+ $1" in c[1] for c in conn.writes("UPDATE so_fulfillment_v2"))
+
+
+@pytest.mark.asyncio
+async def test_release_hands_projection_line_to_release_line():
+    conn = _resize_conn({1: (30.0, 300.0)})
+    parts = await R.release(conn, LINE, [1], kg=100, units=1000)
+    # Only what is linked goes back, not the line's whole 100 kg.
+    assert parts == {1: (30.0, 300.0)}
+
+
+def test_rows_sql_counts_link_rows_not_projection_lines():
+    import pglast
+    sql = R._ROWS_SQL
+    assert sql.count("l.projection_id IS NULL") == 2
+    assert sql.count("FROM plan_line_so_link k") == 2
+    pglast.parse_sql(sql.replace("$1::bigint[]", "ARRAY[1]::bigint[]")
+                        .replace("$2::bigint", "NULL::bigint"))
+
+
+@pytest.mark.asyncio
+async def test_sync_from_qty_delta_never_touches_so_line_for_projection(no_revision_log):
+    from app.modules.production.services import job_card_v2
+    conn = Conn([
+        ("fetchrow", "FROM production_plan_line_v2 WHERE plan_line_id",
+         {"linked_so_fulfillment_ids": [1], "projection_id": 41000001,
+          "planned_qty_kg": 100.0, "planned_qty_units": 1000.0}),
+        ("fetchval", "SELECT projection_id FROM production_plan_line_v2", 41000001),
+        ("fetch", "FROM plan_line_so_link WHERE plan_line_id",
+         [{"so_fulfillment_id": 1, "qty_kg": 60.0, "qty_units": 600.0}]),
+    ])
+    out = await job_card_v2.sync_so_from_qty_delta(conn, LINE, delta_kg=-50, delta_units=-500)
+    assert out["synced"] is True and out["projection_id"] == 41000001
+    assert out["so_lines"] == []
+    assert not any("so_line" in c[1] and "so_line_id" in c[1] and c[0] == "execute" for c in conn.calls)
+    assert not any(c[0] == "execute" and c[1].startswith("UPDATE so_line ") for c in conn.calls)
+    assert no_revision_log == []
+    assert conn.writes("UPDATE so_fulfillment_v2")[0][2] == (10.0, 100.0, 1)

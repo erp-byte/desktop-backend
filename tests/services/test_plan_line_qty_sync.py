@@ -37,13 +37,20 @@ class _LineConn:
         raise AssertionError(s[:70])
 
 
+moves_new_qty: list = []
+
+
 @pytest.fixture
 def moves(monkeypatch):
     calls = []
 
-    async def move(conn, plan_line_id, fids, *, delta_kg, delta_units):
+    async def move(conn, plan_line_id, fids, *, delta_kg, delta_units, new_kg=None, new_units=None):
         calls.append((plan_line_id, list(fids), round(delta_kg, 3), round(delta_units, 3)))
+        news.append((new_kg, new_units))
         return {}
+    news: list = []
+    moves_new_qty[:] = []
+    moves_new_qty.append(news)
     monkeypatch.setattr(so_reservation, "move", move)
     return calls
 
@@ -60,6 +67,13 @@ async def test_a_qty_change_moves_the_so_reservation_by_the_difference(moves):
 async def test_a_rise_reserves_more(moves):
     await plan_v2.update_plan_line(_LineConn(), LINE, {"planned_qty_kg": 125.0})
     assert moves == [(LINE, [11], 25.0, 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_the_line_qty_after_the_change_goes_with_it(moves):
+    # A projection line (projection_orders) needs it; an SO line ignores it.
+    await plan_v2.update_plan_line(_LineConn(), LINE, {"planned_qty_kg": 125.0})
+    assert moves_new_qty[0][0][0] == 125.0
 
 
 @pytest.mark.asyncio

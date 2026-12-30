@@ -2360,10 +2360,27 @@ async def sync_so_from_qty_delta(conn, plan_line_id: int, *,
         return {"synced": False, "reason": "no_delta"}
 
     line = await conn.fetchrow(
-        "SELECT linked_so_fulfillment_ids FROM production_plan_line_v2 WHERE plan_line_id=$1",
+        "SELECT linked_so_fulfillment_ids, projection_id, planned_qty_kg, planned_qty_units "
+        "FROM production_plan_line_v2 WHERE plan_line_id=$1",
         plan_line_id,
     )
     fids = list(line["linked_so_fulfillment_ids"] or []) if line else []
+    from app.modules.production.services import so_reservation
+
+    # A line made against a projection (projection_orders): more kg is more of
+    # the projection, less gives back only what goes below its linked kg, and
+    # the customer's SO quantity (so_line) never changes. Called before the
+    # line's own UPDATE, so its qty after the change is now + delta.
+    if line and line["projection_id"] is not None:
+        moved = await so_reservation.move(
+            conn, plan_line_id, fids, delta_kg=dk, delta_units=du,
+            new_kg=float(line["planned_qty_kg"] or 0) + dk,
+            new_units=float(line["planned_qty_units"] or 0) + du,
+        )
+        return {"synced": True, "projection_id": line["projection_id"],
+                "fulfillment_ids": fids, "so_line_ids": [], "delta_kg": dk,
+                "delta_units": du, "so_lines": [], "released": moved["released"]}
+
     if not fids:
         return {"synced": False, "reason": "no_linked_fulfillments"}
 
@@ -2371,7 +2388,6 @@ async def sync_so_from_qty_delta(conn, plan_line_id: int, *,
     # (so_reservation — a line tied to several splits it instead of putting the
     # whole change on each). An increase the SO hasn't room for raises
     # OverAllocation (a ValueError): roll back.
-    from app.modules.production.services import so_reservation
     try:
         await so_reservation.move(conn, plan_line_id, fids, delta_kg=dk, delta_units=du)
     except so_reservation.OverAllocation as exc:
