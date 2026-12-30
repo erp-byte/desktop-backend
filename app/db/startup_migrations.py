@@ -53,6 +53,10 @@ STARTUP_MIGRATIONS: tuple[str, ...] = (
     # 29 Dec 2026: the Projections module: the projection table, the
     # projections.{view,create,edit,delete} permissions and the `projections` role.
     "166_projections.sql",
+    # 30 Dec 2026: process orders against a projection: production_plan_line_v2.
+    # projection_id and plan_line_so_link (what a projection line holds on each
+    # SO row once Link SO has run).
+    "167_projection_process_orders.sql",
 )
 
 #: Taken inside each file's transaction: one worker at a time. 'MIGR'.

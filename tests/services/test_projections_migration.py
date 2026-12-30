@@ -27,8 +27,9 @@ def _body() -> str:
 
 def test_the_server_applies_it_at_start():
     assert NAME in SM.STARTUP_MIGRATIONS
-    # Append only: it goes after the files listed before it.
-    assert SM.STARTUP_MIGRATIONS.index(NAME) == len(SM.STARTUP_MIGRATIONS) - 1
+    # Append only: it goes right after the file listed before it.
+    names = SM.STARTUP_MIGRATIONS
+    assert names.index(NAME) == names.index("165_stock_take_duplicate_issue_reversal.sql") + 1
 
 
 def test_it_leaves_the_transaction_to_the_runner():
