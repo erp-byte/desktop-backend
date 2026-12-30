@@ -4766,7 +4766,7 @@ async def create_plan_v2(
         async with pool.acquire() as conn:
             async with conn.transaction():
                 result = await create_plan(conn, payload)
-                if result.get("error") in ("no_lines", "no_bom"):
+                if result.get("error") in ("no_lines", "no_bom", "projection_line"):
                     # Raise INSIDE the transaction so create_plan's partial
                     # writes roll back with it. create_plan inserts the plan
                     # header before it resolves each line's bom_id, so a

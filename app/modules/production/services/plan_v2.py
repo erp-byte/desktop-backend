@@ -27,7 +27,7 @@ from decimal import Decimal
 from app.core.helpers import insert_with_pk_retry, new_short_time_id  # noqa: F401
 from app.core.warehouse_scope import WAREHOUSE_NORM_ANY_SQL, WAREHOUSE_NORM_SQL
 from app.modules.production.services import process_rules
-from app.modules.production.services import job_card_v2, so_reservation
+from app.modules.production.services import job_card_v2, projection_orders, so_reservation
 from app.modules.production.services.job_card_v2 import (
     _resolve_sfg_seam_code,
     is_packing_stage,
@@ -120,7 +120,9 @@ async def create_plan(conn, payload: dict) -> dict:
               "area": "...",                                  # optional
               "estimated_hours": 4.0,                          # optional
               "linked_so_fulfillment_ids": [87234561],
-              "steps": [                                       # optional override
+              # or, for a line made against a projection (no SO ids):
+              # "projection_id": 41000001, "linked_so_fulfillment_ids": [],
+              "steps": [                                      # optional override
                 {"process_name": "...", "stage": "...", "floor": "...",
                  "std_time_min": 10, "loss_pct": 0.5, "notes": "..."},
                 ...
@@ -165,6 +167,12 @@ async def create_plan(conn, payload: dict) -> dict:
 
     line_ids: list[int] = []
     for ln in lines:
+        # A line made against a projection (projection_orders): its kg comes
+        # off the projection, so it is checked (and the projection locked)
+        # first; it reserves nothing on SO rows until Link SO.
+        refusal = await projection_orders.check_new_line(conn, ln)
+        if refusal:
+            return refusal
         bom_id = ln.get('bom_id')
         if not bom_id:
             # Derive bom_id from fg_sku_name + active master. Avoids forcing
@@ -190,8 +198,9 @@ async def create_plan(conn, payload: dict) -> dict:
                     plan_line_id,
                     plan_id, fg_sku_name, customer_name, bom_id,
                     planned_qty_kg, planned_qty_units, area, deadline_date,
-                    shift, estimated_hours, linked_so_fulfillment_ids, status
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'planned')
+                    shift, estimated_hours, linked_so_fulfillment_ids, status,
+                    projection_id
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'planned', $13)
                 RETURNING plan_line_id
                 """,
                 new_short_time_id(),
@@ -200,6 +209,7 @@ async def create_plan(conn, payload: dict) -> dict:
                 _ln.get('area'), _parse_date(_ln.get('deadline_date')),
                 _ln.get('shift'), _ln.get('estimated_hours'),
                 _ln.get('linked_so_fulfillment_ids') or [],
+                int(_ln['projection_id']) if _ln.get('projection_id') not in (None, '') else None,
             )
         plan_line_id = await insert_with_pk_retry(conn, _insert_line)
         line_ids.append(plan_line_id)
