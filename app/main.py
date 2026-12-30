@@ -29,6 +29,7 @@ from app.modules.ncr.router import router as ncr_router
 from app.modules.production.router import router as production_router
 from app.modules.production.router_amendments import router as production_amendments_router
 from app.modules.production.router_carton_labels import router as production_carton_labels_router
+from app.modules.production.router_projection_orders import router as production_projection_orders_router
 from app.modules.production.router_audit import router as production_audit_router
 from app.modules.production.router_accounting_crud import router as production_accounting_crud_router
 from app.modules.amendment_router import router as amendment_router
@@ -190,6 +191,7 @@ app.include_router(ncr_router)
 app.include_router(production_router)
 app.include_router(production_amendments_router)
 app.include_router(production_carton_labels_router)
+app.include_router(production_projection_orders_router)
 app.include_router(production_audit_router)
 app.include_router(production_accounting_crud_router)
 app.include_router(amendment_router)

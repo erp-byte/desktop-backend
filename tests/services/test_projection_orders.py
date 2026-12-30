@@ -472,3 +472,21 @@ async def test_sync_from_qty_delta_never_touches_so_line_for_projection(no_revis
     assert not any(c[0] == "execute" and c[1].startswith("UPDATE so_line ") for c in conn.calls)
     assert no_revision_log == []
     assert conn.writes("UPDATE so_fulfillment_v2")[0][2] == (10.0, 100.0, 1)
+
+
+def test_every_sql_in_the_service_parses():
+    """The fakes above match SQL by marker text, so a typo in a statement would
+    pass them; the real parser catches it."""
+    import ast
+    import inspect
+
+    import pglast
+    tree = ast.parse(inspect.getsource(P))
+    found = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value.strip()
+            if text.split(" ", 1)[0].upper() in ("SELECT", "UPDATE", "INSERT", "DELETE"):
+                pglast.parse_sql(text)
+                found += 1
+    assert found >= 15

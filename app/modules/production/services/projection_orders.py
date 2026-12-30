@@ -435,3 +435,186 @@ async def release_line(conn, plan_line_id) -> dict[int, tuple[float, float]]:
     links = await _links(conn, plan_line_id)
     await _give_back(conn, plan_line_id, links)
     return links
+
+
+# ── Reads for SO Creation ─────────────────────────────────────────────────
+
+def _plain(v):
+    """A JSON-safe value: numbers as float, dates / times as ISO text."""
+    from datetime import date, datetime
+    from decimal import Decimal
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, (date, datetime)):
+        return v.isoformat()
+    return v
+
+
+def _row(r) -> dict:
+    return {k: _plain(v) for k, v in dict(r).items()}
+
+
+async def list_projection_orders(conn) -> dict:
+    """Live projections with what has been ordered against them and each live
+    process order (plan not cancelled) with its linked / unlinked kg. Listed:
+    a projection with kg left to order, or an order with kg left to link.
+    Newest projection first. A projection has no entity: its orders carry
+    theirs."""
+    projections = await conn.fetch(
+        """
+        SELECT p.projection_id, p.customer_name, p.article_name, p.quantity_kg, p.value_inr,
+               p.created_at
+          FROM projection p
+         WHERE p.deleted_at IS NULL
+         ORDER BY p.created_at DESC, p.projection_id DESC
+        """
+    )
+    ids = [r["projection_id"] for r in projections]
+    orders = await conn.fetch(
+        """
+        SELECT l.projection_id, l.plan_line_id, l.plan_id, pp.status AS plan_status,
+               pp.entity, pp.warehouse, l.planned_qty_kg, l.planned_qty_units,
+               COALESCE(k.kg, 0) AS linked_kg, COALESCE(k.units, 0) AS linked_units,
+               ARRAY(SELECT DISTINCT h.so_number
+                       FROM plan_line_so_link k2
+                       JOIN so_fulfillment_v2 sf ON sf.so_fulfillment_id = k2.so_fulfillment_id
+                       JOIN so_line sl ON sl.so_line_id = sf.so_line_id
+                       JOIN so_header h ON h.so_id = sl.so_id
+                      WHERE k2.plan_line_id = l.plan_line_id
+                        AND h.so_number IS NOT NULL) AS so_numbers
+          FROM production_plan_line_v2 l
+          JOIN production_plan_v2 pp ON pp.plan_id = l.plan_id
+          LEFT JOIN (SELECT plan_line_id, SUM(qty_kg) AS kg, SUM(qty_units) AS units
+                       FROM plan_line_so_link GROUP BY plan_line_id) k
+                 ON k.plan_line_id = l.plan_line_id
+         WHERE l.projection_id = ANY($1::bigint[])
+           AND pp.status <> 'cancelled'
+         ORDER BY l.plan_line_id DESC
+        """,
+        ids,
+    ) if ids else []
+    by_projection: dict[int, list[dict]] = {}
+    for o in orders:
+        d = _row(o)
+        d["so_numbers"] = list(o["so_numbers"] or [])
+        d["unlinked_kg"] = round(_f(o["planned_qty_kg"]) - _f(o["linked_kg"]), 3)
+        d["unlinked_units"] = round(_f(o["planned_qty_units"]) - _f(o["linked_units"]), 3)
+        by_projection.setdefault(o["projection_id"], []).append(d)
+    out = []
+    for p in projections:
+        mine = by_projection.get(p["projection_id"], [])
+        ordered = round(sum(o["planned_qty_kg"] for o in mine), 3)
+        remaining = round(_f(p["quantity_kg"]) - ordered, 3)
+        if remaining <= _STEP and not any(o["unlinked_kg"] > _STEP for o in mine):
+            continue
+        out.append({**_row(p), "ordered_kg": ordered, "remaining_kg": remaining, "orders": mine})
+    return {"projections": out}
+
+
+async def so_candidates(conn, plan_line_id: int) -> dict:
+    """The SO rows a projection line can be linked to: same entity and article,
+    open, with kg pending. The projection's customer first, then the earliest
+    delivery date."""
+    line = await conn.fetchrow(
+        """
+        SELECT l.plan_line_id, l.projection_id, l.fg_sku_name, l.planned_qty_kg,
+               l.planned_qty_units, p.entity, p.status AS plan_status,
+               pr.customer_name AS projection_customer,
+               COALESCE((SELECT SUM(k.qty_kg) FROM plan_line_so_link k
+                          WHERE k.plan_line_id = l.plan_line_id), 0) AS linked_kg,
+               COALESCE((SELECT SUM(k.qty_units) FROM plan_line_so_link k
+                          WHERE k.plan_line_id = l.plan_line_id), 0) AS linked_units
+          FROM production_plan_line_v2 l
+          JOIN production_plan_v2 p ON p.plan_id = l.plan_id
+          LEFT JOIN projection pr ON pr.projection_id = l.projection_id
+         WHERE l.plan_line_id = $1
+        """,
+        plan_line_id,
+    )
+    if line is None:
+        raise ProjectionRefusal(404, "line_not_found", f"Process order line {plan_line_id} was not found.")
+    if line["projection_id"] is None:
+        raise ProjectionRefusal(409, "not_a_projection_line",
+                                "This process order was made for an SO, not a projection; "
+                                "there is nothing to link.")
+    rows = await conn.fetch(
+        r"""
+        SELECT v.so_fulfillment_id, h.so_number, h.so_date, v.customer_name,
+               v.deadline_date AS delivery_deadline, v.pending_qty_kg, v.pending_qty_units
+          FROM so_fulfillment_v2 v
+          LEFT JOIN so_line   sl ON sl.so_line_id = v.so_line_id
+          LEFT JOIN so_header h  ON h.so_id       = sl.so_id
+         WHERE lower(v.entity) = lower($1)
+           AND lower(regexp_replace(btrim(v.fg_sku_name), '\s+', ' ', 'g')) = $2
+           AND v.order_status IN ('open', 'partial')
+           AND v.pending_qty_kg > 0.0005
+         ORDER BY (lower(regexp_replace(btrim(v.customer_name), '\s+', ' ', 'g')) = $3) DESC,
+                  v.deadline_date NULLS LAST, v.so_fulfillment_id
+         LIMIT 200
+        """,
+        line["entity"], _norm(line["fg_sku_name"]), _norm(line["projection_customer"]),
+    )
+    return {
+        "plan_line_id": plan_line_id,
+        "projection_id": line["projection_id"],
+        "projection_customer": line["projection_customer"],
+        "entity": line["entity"],
+        "article": line["fg_sku_name"],
+        "plan_status": line["plan_status"],
+        "unlinked_kg": round(_f(line["planned_qty_kg"]) - _f(line["linked_kg"]), 3),
+        "unlinked_units": round(_f(line["planned_qty_units"]) - _f(line["linked_units"]), 3),
+        "rows": [_row(r) for r in rows],
+    }
+
+
+async def projection_bom(conn, projection_id: int) -> dict:
+    """The active BOM of a projection's article, in the shape SO Creation's
+    plan builder reads from an SO row's detail (fulfillment_v2.
+    get_fulfillment_detail's `bom`), with no per-SO overrides, plus the pack
+    size (default pcs = kg / pack size)."""
+    p = await conn.fetchrow(
+        "SELECT projection_id, article_name FROM projection WHERE projection_id = $1 "
+        "AND deleted_at IS NULL",
+        projection_id,
+    )
+    if p is None:
+        raise ProjectionRefusal(404, "projection_not_found",
+                                f"Projection {projection_id} was not found. It may have been deleted.")
+    bom = await conn.fetchrow(
+        """
+        SELECT bom_id, floors, pack_size_kg
+          FROM bom_header
+         WHERE fg_sku_name ILIKE $1 AND is_active = TRUE
+         ORDER BY version DESC LIMIT 1
+        """,
+        p["article_name"],
+    )
+    routes, lines = [], []
+    if bom is not None:
+        routes = [{
+            "step_number": r["step_number"], "process_name": r["process_name"], "stage": r["stage"],
+            "std_time_min": _plain(r["std_time_min"]),
+            "loss_pct": _plain(r["loss_pct"]) if r["loss_pct"] is not None else 0.0,
+            "machine_type": r["machine_type"],
+        } for r in await conn.fetch(
+            "SELECT step_number, process_name, stage, std_time_min, loss_pct, machine_type "
+            "FROM bom_process_route WHERE bom_id = $1 ORDER BY step_number",
+            bom["bom_id"],
+        )]
+        lines = [{**_row(r), "is_removed": False} for r in await conn.fetch(
+            "SELECT bom_line_id, material_sku_name, item_type, quantity_per_unit, loss_pct, uom, "
+            "godown FROM bom_line WHERE bom_id = $1 ORDER BY line_number",
+            bom["bom_id"],
+        )]
+    return {
+        "projection_id": projection_id,
+        "article_name": p["article_name"],
+        "bom": {
+            "bom_id": bom["bom_id"] if bom else None,
+            "bom_note": None if bom else "No BOM found",
+            "process_routes": routes,
+            "lines": lines,
+            "floors": list(bom["floors"] or []) if bom else [],
+            "pack_size_kg": _plain(bom["pack_size_kg"]) if bom else None,
+        },
+    }
