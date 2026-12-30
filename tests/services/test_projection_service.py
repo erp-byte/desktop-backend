@@ -43,8 +43,10 @@ class _Tx:
 
 class FakeConn:
     def __init__(self, *, article="auto", projection="auto", rows=None, summary=None,
-                 articles=None):
+                 articles=None, orders=None):
         self.article = _article() if article == "auto" else article
+        # The live process orders made against the projection (projection_orders).
+        self.orders = orders or {"plan_ids": [], "ordered_kg": Decimal("0")}
         self.projection = _projection() if projection == "auto" else projection
         self.rows = rows if rows is not None else [_projection()]
         self.summary = summary or {"total": 1, "quantity_kg": Decimal("440.000"),
@@ -85,6 +87,13 @@ class FakeConn:
         if s.startswith("SELECT COUNT(*) AS total"):
             self.reads.append((s, args))
             return self.summary
+        if s.startswith("SELECT sku_id, quantity_kg FROM projection"):
+            self.reads.append((s, args))
+            return None if self.projection is None else {
+                "sku_id": self.projection["sku_id"], "quantity_kg": self.projection["quantity_kg"]}
+        if "FROM production_plan_line_v2" in s:
+            self.reads.append((s, args))
+            return self.orders
         raise AssertionError(f"unexpected fetchrow: {s[:90]}")
 
     async def fetch(self, sql, *args):
@@ -301,3 +310,73 @@ def test_the_article_search_is_ranked_short_and_leaves_out_sfg():
     assert "'sfg'" in sql and "LIMIT $3" in sql
     assert out == [{"sku_id": 501, "particulars": "Almond Classic 500g", "item_type": "fg",
                     "item_group": "Almond", "sub_group": None}]
+
+
+# ── Guards while process orders are live (projection_orders) ────────────────
+
+def _orders(*plan_ids, kg="300.000"):
+    return {"plan_ids": list(plan_ids), "ordered_kg": Decimal(kg)}
+
+
+def _lock_then_orders(conn):
+    """The projection row is locked before its orders are read."""
+    sqls = [sql for sql, _ in conn.reads]
+    lock = next(i for i, q in enumerate(sqls) if q.startswith("SELECT sku_id, quantity_kg FROM projection"))
+    orders = next(i for i, q in enumerate(sqls) if "FROM production_plan_line_v2" in q)
+    assert sqls[lock].endswith("FOR UPDATE") and lock < orders
+
+
+def test_delete_refused_with_live_orders():
+    conn = FakeConn(orders=_orders(9001, 9002))
+    err = refused(svc.delete_projection(conn, User(), 41000001), "projection_has_orders")
+    assert err.status == 409
+    assert err.message == ("Projection 41000001 has live process orders (9001, 9002). "
+                           "Cancel them before deleting it.")
+    assert err.details["plan_ids"] == [9001, 9002]
+    assert conn.writes == []
+    _lock_then_orders(conn)
+
+
+def test_quantity_below_ordered_refused():
+    conn = FakeConn(orders=_orders(9001, kg="300.000"))
+    err = refused(svc.update_projection(conn, User(), 41000001, customer_name="HW Wellness",
+                                        sku_id=501, quantity_kg="299.999", value_inr="1"),
+                  "below_ordered")
+    assert err.status == 409
+    assert err.message == ("300 kg of this projection is already in process orders, so its "
+                           "quantity can't go below that.")
+    assert conn.writes == []
+    _lock_then_orders(conn)
+
+
+def test_quantity_down_to_exactly_the_ordered_kg_saves():
+    conn = FakeConn(orders=_orders(9001, kg="300.000"))
+    run(svc.update_projection(conn, User(), 41000001, customer_name="HW Wellness", sku_id=501,
+                              quantity_kg="300", value_inr="1"))
+    assert len(conn.writes) == 1
+
+
+def test_article_change_refused_with_orders():
+    conn = FakeConn(article=_article(sku_id=777, particulars="Cashew W320 1kg"),
+                    orders=_orders(9001, kg="10.000"))
+    err = refused(svc.update_projection(conn, User(), 41000001, customer_name="HW Wellness",
+                                        sku_id=777, quantity_kg="440", value_inr="1"),
+                  "article_has_orders")
+    assert err.status == 409
+    assert err.message == "This projection has live process orders, so its article can't change."
+    assert conn.writes == []
+
+
+def test_edit_without_orders_still_saves():
+    conn = FakeConn(article=_article(sku_id=777, particulars="Cashew W320 1kg"))
+    out = run(svc.update_projection(conn, User(), 41000001, customer_name="HW Wellness",
+                                    sku_id=777, quantity_kg="1", value_inr="1"))
+    assert len(conn.writes) == 1 and out["sku_id"] == 777
+
+
+def test_the_live_orders_read_leaves_out_cancelled_plans_and_parses():
+    sql = " ".join(svc._LIVE_ORDERS_SQL.split())
+    assert "l.projection_id = $1" in sql and "p.status <> 'cancelled'" in sql
+    pglast = pytest.importorskip("pglast")
+    for q in (svc._LOCK_SQL, svc._LIVE_ORDERS_SQL):
+        pglast.parse_sql(q)

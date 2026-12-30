@@ -13,6 +13,12 @@ neither offered nor accepted.
 Delete is soft: the row keeps deleted_at and deleted_by and drops out of every
 read, so a mistaken delete can be put back from the database.
 
+Process orders can be made against a projection (projection_orders, migration
+167). While any of them is live (its plan isn't cancelled) the projection can't
+be deleted, its article can't change and its quantity can't go below the kg
+already ordered. The row is locked first, as making an order locks it, so an
+edit and a new order can't pass each other.
+
 Refusals are raised as ProjectionError (the router turns them into HTTP
 errors). Every write must run inside the caller's transaction.
 """
@@ -54,6 +60,19 @@ SELECT sku_id, particulars, item_type, item_group, sub_group
           length(particulars) ASC,
           particulars ASC
  LIMIT $3
+"""
+
+_LOCK_SQL = ("SELECT sku_id, quantity_kg FROM projection "
+             "WHERE projection_id = $1 AND deleted_at IS NULL FOR UPDATE")
+
+# The live process orders made against a projection: their plans and kg.
+_LIVE_ORDERS_SQL = """
+SELECT COALESCE(array_agg(DISTINCT l.plan_id ORDER BY l.plan_id), '{}') AS plan_ids,
+       COALESCE(SUM(l.planned_qty_kg), 0) AS ordered_kg
+  FROM production_plan_line_v2 l
+  JOIN production_plan_v2 p ON p.plan_id = l.plan_id
+ WHERE l.projection_id = $1
+   AND p.status <> 'cancelled'
 """
 
 _NUMBERS = ("quantity_kg", "value_inr")
@@ -268,13 +287,39 @@ async def get_projection(conn, projection_id: int) -> dict[str, Any]:
     return _shape(row)
 
 
+async def _locked_with_orders(conn, projection_id: int) -> tuple[Any, list[int], Decimal]:
+    """The projection row, locked, with its live orders' plan ids and kg."""
+    current = await conn.fetchrow(_LOCK_SQL, projection_id)
+    if current is None:
+        raise _not_found(projection_id)
+    orders = await conn.fetchrow(_LIVE_ORDERS_SQL, projection_id)
+    plan_ids = [int(x) for x in (orders["plan_ids"] or [])]
+    return current, plan_ids, Decimal(str(orders["ordered_kg"] or 0))
+
+
+def _kg_text(kg: Decimal) -> str:
+    """300.000 -> "300", 299.500 -> "299.5"."""
+    return format(kg.normalize(), "f")
+
+
 async def update_projection(conn, user, projection_id: int, *, customer_name: Any, sku_id: Any,
                             quantity_kg: Any, value_inr: Any) -> dict[str, Any]:
     """Replace the customer, article, quantity and value. The id and who made
-    it stay; who changed it and when are recorded."""
+    it stay; who changed it and when are recorded. With live process orders the
+    article stays and the quantity can't go below the kg ordered."""
     customer, article, quantity, value = await _read_fields(
         conn, customer_name=customer_name, sku_id=sku_id, quantity_kg=quantity_kg,
         value_inr=value_inr)
+    current, plan_ids, ordered = await _locked_with_orders(conn, projection_id)
+    if plan_ids and article["sku_id"] != current["sku_id"]:
+        raise ProjectionError(409, "article_has_orders",
+                              "This projection has live process orders, so its article can't change.",
+                              plan_ids=plan_ids)
+    if quantity < ordered:
+        raise ProjectionError(409, "below_ordered",
+                              f"{_kg_text(ordered)} kg of this projection is already in process "
+                              "orders, so its quantity can't go below that.",
+                              ordered_kg=float(ordered), plan_ids=plan_ids)
     row = await conn.fetchrow(
         f"""UPDATE projection SET customer_name = $2, sku_id = $3, article_name = $4,
                    item_type = $5, quantity_kg = $6, value_inr = $7,
@@ -289,7 +334,14 @@ async def update_projection(conn, user, projection_id: int, *, customer_name: An
 
 
 async def delete_projection(conn, user, projection_id: int) -> dict[str, Any]:
-    """Soft delete: the row stays, marked with who deleted it and when."""
+    """Soft delete: the row stays, marked with who deleted it and when.
+    Refused while process orders made against it are live."""
+    _, plan_ids, _ = await _locked_with_orders(conn, projection_id)
+    if plan_ids:
+        raise ProjectionError(409, "projection_has_orders",
+                              f"Projection {projection_id} has live process orders "
+                              f"({', '.join(str(i) for i in plan_ids)}). Cancel them before deleting it.",
+                              plan_ids=plan_ids)
     row = await conn.fetchrow(
         """UPDATE projection SET deleted_at = now(), deleted_by = $2, deleted_by_user_id = $3
             WHERE projection_id = $1 AND deleted_at IS NULL

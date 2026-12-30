@@ -60,6 +60,8 @@ class FakeConn:
             return {"total": 1, "quantity_kg": Decimal("440"), "value_inr": Decimal("352000")}
         if s.startswith("UPDATE projection SET deleted_at"):
             return {"projection_id": args[0]}
+        if "FROM production_plan_line_v2" in s:     # no live process orders on it
+            return {"plan_ids": [], "ordered_kg": Decimal("0")}
         return dict(ROW)
 
     async def fetch(self, sql, *args):
