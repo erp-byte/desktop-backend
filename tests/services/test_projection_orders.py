@@ -513,6 +513,43 @@ async def test_sync_from_qty_delta_never_touches_so_line_for_projection(no_revis
     assert conn.writes("UPDATE so_fulfillment_v2")[0][2] == (10.0, 100.0, 1)
 
 
+# ── list_projection_orders: pcs come from the article master's uom ────────
+
+def _listed(uom):
+    from decimal import Decimal
+    return Conn([
+        ("fetch", "FROM projection p", [{
+            "projection_id": 41000001, "customer_name": "HW Wellness",
+            "article_name": "Almond Classic 500g", "quantity_kg": Decimal("440.000"),
+            "value_inr": Decimal("1000.00"), "created_at": None, "sku_uom_kg": uom}]),
+        ("fetch", "FROM production_plan_line_v2 l", []),
+    ])
+
+
+@pytest.mark.asyncio
+async def test_list_gives_each_projection_its_articles_uom():
+    from decimal import Decimal
+    out = await P.list_projection_orders(_listed(Decimal("0.500")))
+    assert out["projections"][0]["sku_uom_kg"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_list_an_article_with_no_uom_gives_none():
+    out = await P.list_projection_orders(_listed(None))
+    assert out["projections"][0]["sku_uom_kg"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_reads_uom_from_all_sku_by_name_then_by_sku_id():
+    conn = _listed(None)
+    await P.list_projection_orders(conn)
+    sql = next(c[1] for c in conn.calls if "FROM projection p" in c[1])
+    assert "all_sku" in sql and "s.uom" in sql and "AS sku_uom_kg" in sql
+    # The master is reloaded from Tally: the saved name wins over the saved id.
+    assert "lower(trim(s.particulars)) = lower(trim(p.article_name))" in sql
+    assert "s.sku_id = p.sku_id" in sql and "s.uom > 0" in sql
+
+
 def test_every_sql_in_the_service_parses():
     """The fakes above match SQL by marker text, so a typo in a statement would
     pass them; the real parser catches it."""

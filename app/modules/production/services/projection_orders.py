@@ -551,11 +551,23 @@ async def list_projection_orders(conn) -> dict:
     process order (plan not cancelled) with its linked / unlinked kg. Listed:
     a projection with kg left to order, or an order with kg left to link.
     Newest projection first. A projection has no entity: its orders carry
-    theirs."""
+    theirs.
+
+    sku_uom_kg is the article's all_sku.uom (kg in one pc), so SO Creation
+    gives a projection card its pcs as kg / uom; None when the master has no
+    uom above 0 for it. The master is reloaded from Tally, so the saved name
+    is matched first and the saved sku_id only when no row has that name."""
     projections = await conn.fetch(
         """
         SELECT p.projection_id, p.customer_name, p.article_name, p.quantity_kg, p.value_inr,
-               p.created_at
+               p.created_at,
+               (SELECT s.uom FROM all_sku s
+                 WHERE s.uom > 0
+                   AND (lower(trim(s.particulars)) = lower(trim(p.article_name))
+                        OR s.sku_id = p.sku_id)
+                 ORDER BY (lower(trim(s.particulars)) = lower(trim(p.article_name))) DESC,
+                          (s.sku_id = p.sku_id) DESC NULLS LAST, s.sku_id DESC
+                 LIMIT 1) AS sku_uom_kg
           FROM projection p
          WHERE p.deleted_at IS NULL
          ORDER BY p.created_at DESC, p.projection_id DESC
