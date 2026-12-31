@@ -7916,6 +7916,9 @@ async def start_jc_v2(
     pool = request.app.state.db_pool
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # START opens the first batch itself (start_job_card -> open_batch),
+            # so a Packing card waiting for an SO (design 4.5) can't start.
+            await _hold_if_waiting(conn, job_card_id, packing_only=True)
             result = await start_job_card(conn, job_card_id=job_card_id)
     _raise_if_locked(result)
     if result.get("error") == "job_card_not_found":

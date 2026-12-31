@@ -116,20 +116,38 @@ def _kg(v) -> str:
 
 # ── Reading a line / a projection ─────────────────────────────────────────
 
-# The projection with what its live lines (plan not cancelled) have ordered,
-# leaving out line $2 (NULL on create). Locked: its kg is counted under the lock.
+# The projection row, locked. What its live lines have ordered is read by
+# _ORDERED_SQL in a LATER statement: under READ COMMITTED a statement that
+# waits on the lock still reads from the snapshot it started with, so a sum
+# taken in the locking statement would miss lines another planner committed
+# while it waited, and both could order the same kg.
 _PROJECTION_SQL = """
-SELECT p.projection_id, p.customer_name, p.article_name, p.quantity_kg, p.deleted_at,
-       COALESCE((SELECT SUM(l.planned_qty_kg)
-                   FROM production_plan_line_v2 l
-                   JOIN production_plan_v2 pp ON pp.plan_id = l.plan_id
-                  WHERE l.projection_id = p.projection_id
-                    AND pp.status <> 'cancelled'
-                    AND l.plan_line_id IS DISTINCT FROM $2::bigint), 0) AS ordered_kg
+SELECT p.projection_id, p.customer_name, p.article_name, p.quantity_kg, p.deleted_at
   FROM projection p
  WHERE p.projection_id = $1
    FOR UPDATE OF p
 """
+
+# What the projection's live lines (plan not cancelled) have ordered, leaving
+# out line $2 (NULL on create).
+_ORDERED_SQL = """
+SELECT COALESCE(SUM(l.planned_qty_kg), 0)
+  FROM production_plan_line_v2 l
+  JOIN production_plan_v2 pp ON pp.plan_id = l.plan_id
+ WHERE l.projection_id = $1
+   AND pp.status <> 'cancelled'
+   AND l.plan_line_id IS DISTINCT FROM $2::bigint
+"""
+
+
+async def _locked_projection(conn, projection_id, other_than_line=None) -> dict | None:
+    """The projection locked FOR UPDATE, with `ordered_kg` = what its other live
+    lines have ordered, counted after the lock is held. None when not found."""
+    row = await conn.fetchrow(_PROJECTION_SQL, projection_id)
+    if row is None:
+        return None
+    ordered = await conn.fetchval(_ORDERED_SQL, projection_id, other_than_line)
+    return {**dict(row), "ordered_kg": ordered or 0}
 
 
 async def projection_of_line(conn, plan_line_id) -> int | None:
@@ -161,7 +179,7 @@ async def check_new_line(conn, line: dict) -> dict | None:
     if line.get("linked_so_fulfillment_ids"):
         return _projection_error(pid, "A process order line is made against a projection or "
                                       "against SOs, not both.")
-    row = await conn.fetchrow(_PROJECTION_SQL, pid, None)
+    row = await _locked_projection(conn, pid)
     if row is None or row["deleted_at"] is not None:
         return _projection_error(pid, f"Projection {pid} was not found. It may have been deleted.")
     if _norm(row["article_name"]) != _norm(line.get("fg_sku_name")):
@@ -414,7 +432,7 @@ async def resize_line(conn, plan_line_id, projection_id, *, new_kg, new_units,
     proportion to what each holds. The SO's own ordered qty never changes.
     Returns {"released": {row: (kg, pcs)}}."""
     if _f(delta_kg) > _STEP:
-        row = await conn.fetchrow(_PROJECTION_SQL, projection_id, plan_line_id)
+        row = await _locked_projection(conn, projection_id, plan_line_id)
         if row is None or row["deleted_at"] is not None:
             raise ProjectionOverOrder(
                 f"Projection {projection_id} was deleted, so this order can't grow.")

@@ -53,7 +53,7 @@ class GateConn:
 def client(monkeypatch):
     import app.modules.auth.services.auth_service as auth_service
     import app.modules.auth.services.permission_service as perm_svc
-    from app.modules.production.services import carton_label_service, job_card_batch_v2, sfg_box_service
+    from app.modules.production.services import carton_label_service, job_card_batch_v2, job_card_v2, sfg_box_service
 
     async def _validate(_conn, _token):
         return dict(SESSION)
@@ -79,12 +79,17 @@ def client(monkeypatch):
         reached.append("cartons")
         return {"boxes": []}
 
+    async def _start(conn, **kw):
+        reached.append("start")
+        return {"started": True, "job_card_id": kw.get("job_card_id"), "status": "in_progress"}
+
     monkeypatch.setattr(auth_service, "validate_session", _validate)
     monkeypatch.setattr(perm_svc, "check_permission", _check)
     monkeypatch.setattr(job_card_batch_v2, "open_batch", _open_batch)
     monkeypatch.setattr(sfg_box_service, "create_wip_boxes", _boxes)
     monkeypatch.setattr(sfg_box_service, "scan_receive_sfg_box", _scan)
     monkeypatch.setattr(carton_label_service, "mint_cartons", _mint)
+    monkeypatch.setattr(job_card_v2, "start_job_card", _start)
 
     def _make(conn):
         app.state.db_pool = _Pool(conn)
@@ -133,6 +138,21 @@ def test_producer_batch_open_not_refused(client):
     res = c.post(f"{JC}/batches/open", json={})
     assert res.status_code == 200, res.text
     assert reached == ["open_batch"]
+
+
+def test_packing_start_refused_while_waiting(client):
+    # START opens the card's first batch itself (start_job_card ->
+    # open_batch), so the Packing card's wait has to hold START too.
+    c, reached = client(GateConn(output_kind="FG"))
+    _held(c.put(f"{JC}/start"))
+    assert reached == []
+
+
+def test_producer_start_not_refused(client):
+    c, reached = client(GateConn(output_kind="SFG"))
+    res = c.put(f"{JC}/start")
+    assert res.status_code == 200, res.text
+    assert reached == ["start"]
 
 
 def test_linked_order_prints(client):

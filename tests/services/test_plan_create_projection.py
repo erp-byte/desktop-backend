@@ -19,6 +19,8 @@ class ProjectionConn(FakeConn):
         return await super().fetchrow(sql, *args)
 
     async def fetchval(self, sql, *args):
+        if "SUM(l.planned_qty_kg)" in sql:
+            return 440.0 - self.remaining
         if "INSERT INTO production_plan_line_v2" in sql:
             self.line_inserts.append(args)
         return await super().fetchval(sql, *args)

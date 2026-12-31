@@ -130,6 +130,13 @@ def _projection(qty=440.0, ordered=300.0, article="Almond Classic 500g", deleted
             "deleted_at": "2026-12-30" if deleted else None}
 
 
+def _projection_reads(qty=440.0, ordered=300.0, **kw):
+    """The two reads of a projection's room: the locked row, then (a later
+    statement) what its other live lines have ordered."""
+    return [("fetchrow", "FROM projection p", _projection(qty=qty, ordered=ordered, **kw)),
+            ("fetchval", "SUM(l.planned_qty_kg)", ordered)]
+
+
 def _new_line(kg=150.0, **kw):
     return {"fg_sku_name": "almond classic 500g ", "planned_qty_kg": kg, "planned_qty_units": 300,
             "projection_id": 41000001, "linked_so_fulfillment_ids": [], **kw}
@@ -139,7 +146,7 @@ def _new_line(kg=150.0, **kw):
 
 @pytest.mark.asyncio
 async def test_check_new_line_refuses_more_than_remaining():
-    conn = Conn([("fetchrow", "FROM projection p", _projection(qty=440, ordered=300))])
+    conn = Conn(_projection_reads(qty=440, ordered=300))
     err = await P.check_new_line(conn, _new_line(kg=150))
     assert err["error"] == "projection_line"
     assert "140 kg left" in err["message"]
@@ -148,14 +155,46 @@ async def test_check_new_line_refuses_more_than_remaining():
 
 
 @pytest.mark.asyncio
+async def test_room_is_counted_after_the_projection_lock():
+    # Under READ COMMITTED a statement that waits on a row lock still reads
+    # from the snapshot it started with, so a sum taken in the locking
+    # statement misses lines another planner committed while it waited (two
+    # 300 kg orders on a 440 kg projection would both pass). Lock first;
+    # count the ordered kg in a later statement.
+    conn = Conn([("fetchrow", "FROM projection p", _projection(qty=440, ordered=0)),
+                 ("fetchval", "SUM(l.planned_qty_kg)", 300.0)])
+    err = await P.check_new_line(conn, _new_line(kg=150))
+    assert err is not None and "140 kg left" in err["message"]
+    lock = next(i for i, c in enumerate(conn.calls) if "FOR UPDATE" in c[1])
+    count = next(i for i, c in enumerate(conn.calls) if "SUM(l.planned_qty_kg)" in c[1])
+    assert lock < count
+    assert "SUM(" not in conn.calls[lock][1]
+    assert conn.calls[count][2] == (41000001, None)
+
+
+@pytest.mark.asyncio
+async def test_resize_room_is_counted_after_the_projection_lock():
+    conn = Conn([("fetch", "FROM plan_line_so_link WHERE plan_line_id", []),
+                 ("fetchrow", "FROM projection p", _projection(qty=440, ordered=0)),
+                 ("fetchval", "SUM(l.planned_qty_kg)", 300.0)])
+    with pytest.raises(P.ProjectionOverOrder):
+        await P.resize_line(conn, LINE, 41000001, new_kg=150, new_units=300, delta_kg=50)
+    lock = next(i for i, c in enumerate(conn.calls) if "FOR UPDATE" in c[1])
+    count = next(i for i, c in enumerate(conn.calls) if "SUM(l.planned_qty_kg)" in c[1])
+    assert lock < count and "SUM(" not in conn.calls[lock][1]
+    # The other lines are counted without this one ($2 = the line).
+    assert conn.calls[count][2] == (41000001, LINE)
+
+
+@pytest.mark.asyncio
 async def test_check_new_line_accepts_what_is_left():
-    conn = Conn([("fetchrow", "FROM projection p", _projection(qty=440, ordered=300))])
+    conn = Conn(_projection_reads(qty=440, ordered=300))
     assert await P.check_new_line(conn, _new_line(kg=140)) is None
 
 
 @pytest.mark.asyncio
 async def test_check_new_line_refuses_other_article():
-    conn = Conn([("fetchrow", "FROM projection p", _projection(article="Cashew 250g"))])
+    conn = Conn(_projection_reads(article="Cashew 250g"))
     err = await P.check_new_line(conn, _new_line(kg=10))
     assert err["error"] == "projection_line" and "Cashew 250g" in err["message"]
 
@@ -170,7 +209,7 @@ async def test_check_new_line_refuses_mixed_projection_and_so_ids():
 
 @pytest.mark.asyncio
 async def test_check_new_line_refuses_deleted_projection():
-    conn = Conn([("fetchrow", "FROM projection p", _projection(deleted=True))])
+    conn = Conn(_projection_reads(deleted=True))
     err = await P.check_new_line(conn, _new_line(kg=10))
     assert "not found" in err["message"]
 
@@ -371,7 +410,7 @@ def _resize_conn(links, *, qty=440.0, ordered_other=300.0, pid_of_line=41000001)
         ("fetchval", "SELECT projection_id FROM production_plan_line_v2", pid_of_line),
         ("fetch", "FROM plan_line_so_link WHERE plan_line_id",
          [{"so_fulfillment_id": f, "qty_kg": k, "qty_units": u} for f, (k, u) in links.items()]),
-        ("fetchrow", "FROM projection p", _projection(qty=qty, ordered=ordered_other)),
+        *_projection_reads(qty=qty, ordered=ordered_other),
     ])
 
 
@@ -382,7 +421,7 @@ async def test_resize_line_up_checks_projection_room():
         await P.resize_line(conn, LINE, 41000001, new_kg=150, new_units=300, delta_kg=50)
     assert "140 kg" in str(e.value)
     # The other lines are counted without this one ($2 = the line).
-    proj = next(c for c in conn.calls if "FROM projection p" in c[1])
+    proj = next(c for c in conn.calls if "SUM(l.planned_qty_kg)" in c[1])
     assert proj[2] == (41000001, LINE)
     conn = _resize_conn({})
     out = await P.resize_line(conn, LINE, 41000001, new_kg=140, new_units=300, delta_kg=40)

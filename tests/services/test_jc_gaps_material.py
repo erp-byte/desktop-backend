@@ -218,7 +218,9 @@ def test_the_start_route_answers_409_for_material_not_received(monkeypatch):
         return None
     monkeypatch.setattr(jcv2, "start_job_card", refuse)
     monkeypatch.setattr(PR, "_assert_jc_writable_by_user", in_scope)
-    conn = SimpleNamespace(transaction=lambda: _Ctx(None))
+    async def not_waiting(sql, *args):
+        return None  # the projection wait probe: this card's order has an SO
+    conn = SimpleNamespace(transaction=lambda: _Ctx(None), fetchrow=not_waiting)
     req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
         db_pool=SimpleNamespace(acquire=lambda: _Ctx(conn)))))
     user = SimpleNamespace(full_name="Floor F", phone=None, is_admin=False)
