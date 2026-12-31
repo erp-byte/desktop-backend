@@ -188,6 +188,31 @@ class PoListResponse(BaseModel):
     items: list[PoListItem]
 
 
+# ── GET /api/v1/po/article-totals (Material In export, second sheet) ──────
+
+
+class PoArticleTotal(BaseModel):
+    """One article over the POs the list's filters select. The article is the
+    line's matched name, else Tally's particulars; spellings that differ only
+    in case or spaces are one article, shown as its first PO spells it."""
+    article: str
+    uom: str | None = None
+    po_count: int
+    ordered_weight: float | None = None   # PO Wt: sum of the lines' po_weight
+    received_weight: float                # Recv Wt: net weight of the boxes in
+    # Still to receive: each line's PO Wt less its Recv Wt, never below 0, so
+    # an over-received PO does not hide another PO's shortfall.
+    pending_weight: float
+    ordered_count: float | None = None    # PO Cnt: sum of pack_count
+    received_count: int | None = None     # Recv Cnt: box counts typed in; null when none was
+    received_boxes: int
+
+
+class PoArticleTotalsResponse(BaseModel):
+    total_pos: int
+    articles: list[PoArticleTotal]
+
+
 # ── GET /api/v1/po/{transaction_no} (detail) ─────────────────────────────
 
 

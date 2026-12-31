@@ -31,6 +31,7 @@ from app.modules.auth.middleware import AuthUser, require_permission
 from app.modules.purchase.schemas.po_api import (
     CommitRequest,
     CommitResponse,
+    PoArticleTotalsResponse,
     PoDeleteResponse,
     PoDetailResponse,
     PoIntimationRequest,
@@ -300,6 +301,62 @@ async def list_pos(
             for r in rows
         ],
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3b. GET /api/v1/po/article-totals — declared before /{transaction_no}, which
+#     would otherwise take "article-totals" for a transaction number.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@router.get("/article-totals", response_model=PoArticleTotalsResponse)
+async def get_article_totals(
+    request: Request,
+    # The list's filters that Material In sends (lib/po.ts PoListQuery).
+    entity: str | None = Query(None, pattern="^(cfpl|cdpl)$"),
+    po_number_contains: str | None = Query(None),
+    search: str | None = Query(None, max_length=100),
+    vendor_supplier_name_contains: str | None = Query(None),
+    order_reference_no_contains: str | None = Query(None),
+    narration_contains: str | None = Query(None),
+    consignee_address_contains: str | None = Query(None),
+    supplier_id: str | None = Query(None),
+    voucher_type: str | None = Query(None),
+    po_date_from: str | None = Query(None),
+    po_date_to: str | None = Query(None),
+    section: str | None = Query(None, pattern="^(site|today|pending|completed)$"),
+    today_date: str | None = Query(None),
+    site: str | None = Query(None, max_length=200),
+    all_sites: bool = Query(False),
+    include_deleted: bool = Query(False),
+    user: AuthUser = Depends(require_permission("purchase", "po", action="read")),
+):
+    """Material In's Direct (all columns) export, sheet "Article Totals": one
+    row per article over every PO the same filters list (not one page), with
+    PO weight / count, what the boxes brought in and what is still to come
+    (po_query.article_totals_sql)."""
+    allowed = await _allowed_entities_for(request, user)
+    if entity is not None:
+        _check_entity_allowed(entity, allowed)
+    filters = _filter_dict_from_query(
+        entity=entity, po_number_contains=po_number_contains, search=search,
+        vendor_supplier_name_contains=vendor_supplier_name_contains,
+        order_reference_no_contains=order_reference_no_contains,
+        narration_contains=narration_contains, consignee_address_contains=consignee_address_contains,
+        supplier_id=supplier_id, voucher_type=voucher_type,
+        po_date_from=po_date_from, po_date_to=po_date_to,
+        section=section, today_date=today_date, site=site,
+    )
+    pool = request.app.state.db_pool
+    hidden = await hidden_sites_for(pool, user)
+    where_sql, params = po_query.build_where(
+        filters=filters, include_deleted=include_deleted, entity_scope=allowed,
+        hidden_sites=[] if all_sites else hidden,
+    )
+    async with pool.acquire() as conn:
+        total_pos = await conn.fetchval(f"SELECT COUNT(*) FROM po_header WHERE {where_sql}", *params)
+        rows = await conn.fetch(po_query.article_totals_sql(where_sql), *params)
+    return {"total_pos": int(total_pos or 0), "articles": [po_query.article_total_row(r) for r in rows]}
 
 
 # ═══════════════════════════════════════════════════════════════════════════

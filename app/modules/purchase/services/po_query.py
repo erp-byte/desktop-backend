@@ -327,6 +327,61 @@ def list_page_sql(where_sql: str, sort_col: str, sort_dir: str, n_params: int,
     """
 
 
+def article_totals_sql(where_sql: str) -> str:
+    """GET /api/v1/po/article-totals: one row per article over the POs that
+    build_where's `where_sql` selects (the list's filters). The article is the
+    line's matched name, else Tally's particulars; names that differ only in
+    case or spaces are one article, shown as the first PO (by transaction no.)
+    spells it. Received = the boxes in, as receipt_match.LINE_RECEIPT_SQL counts
+    them; still to receive = each line's PO weight less its boxes, never below
+    0, summed — so one over-received PO does not hide another's shortfall."""
+    return f"""
+        WITH h AS (SELECT transaction_no FROM po_header WHERE {where_sql}),
+        l AS (
+            SELECT l.transaction_no, l.line_number,
+                   regexp_replace(btrim(COALESCE(NULLIF(btrim(l.sku_name), ''), l.particulars, '')),
+                                  '\\s+', ' ', 'g') AS article,
+                   NULLIF(btrim(l.uom), '') AS uom, l.po_weight, l.pack_count,
+                   COALESCE(r.rec_wt, 0) AS rec_wt, r.counted, COALESCE(r.n_boxes, 0) AS n_boxes
+              FROM po_line l
+              JOIN h ON h.transaction_no = l.transaction_no
+              LEFT JOIN LATERAL (
+                  SELECT SUM(b.net_weight) AS rec_wt, SUM(b.count) AS counted, COUNT(b.box_id) AS n_boxes
+                    FROM po_box b
+                   WHERE b.transaction_no = l.transaction_no AND b.line_number = l.line_number
+              ) r ON TRUE
+        )
+        SELECT (array_agg(article ORDER BY transaction_no, line_number))[1] AS article,
+               string_agg(DISTINCT uom, ', ' ORDER BY uom) AS uom,
+               COUNT(DISTINCT transaction_no) AS po_count,
+               SUM(po_weight) AS ordered_weight,
+               SUM(rec_wt) AS received_weight,
+               SUM(GREATEST(COALESCE(po_weight, 0) - rec_wt, 0)) AS pending_weight,
+               SUM(pack_count) AS ordered_count,
+               SUM(counted) AS received_count,
+               SUM(n_boxes) AS received_boxes
+          FROM l
+         GROUP BY lower(article)
+         ORDER BY lower(article)
+    """
+
+
+def article_total_row(r) -> dict:
+    """An article_totals_sql row as PoArticleTotal's fields."""
+    num = lambda v: float(v) if v is not None else None  # noqa: E731
+    return {
+        "article": r["article"] or "(no article name)",
+        "uom": r["uom"],
+        "po_count": int(r["po_count"]),
+        "ordered_weight": num(r["ordered_weight"]),
+        "received_weight": float(r["received_weight"] or 0),
+        "pending_weight": float(r["pending_weight"] or 0),
+        "ordered_count": num(r["ordered_count"]),
+        "received_count": int(r["received_count"]) if r["received_count"] is not None else None,
+        "received_boxes": int(r["received_boxes"] or 0),
+    }
+
+
 def to_iso_date(v: Any) -> str | None:
     if v is None:
         return None
