@@ -102,10 +102,15 @@ CARTONS = {"count": 2, "packets": 10, "batch_no": "B1", "packed_on": "2026-12-30
 JC = "/api/v1/production/job-cards-v2/5001"
 
 
-def _held(res):
+# The Packing card's refusals say what waits: packing, not just stickers.
+PACK = ("This order was made against a projection. Link it to an SO on SO Creation "
+        "before packing starts.")
+
+
+def _held(res, message=WAIT):
     assert res.status_code == 409, res.text
     body = res.json()
-    assert body["error"] == "projection_not_linked" and body["message"] == WAIT
+    assert body["error"] == "projection_not_linked" and body["message"] == message
     assert body["details"]["projection_id"] == 41000001
 
 
@@ -123,13 +128,13 @@ def test_cartons_refused_while_waiting(client):
 
 def test_packing_batch_open_refused_while_waiting(client):
     c, reached = client(GateConn(output_kind="FG"))
-    _held(c.post(f"{JC}/batches/open", json={}))
+    _held(c.post(f"{JC}/batches/open", json={}), PACK)
     assert reached == []
 
 
 def test_packing_box_scan_refused_while_waiting(client):
     c, reached = client(GateConn(output_kind="FG"))
-    _held(c.post(f"{JC}/scan-sfg-boxes", json={"box_ids": ["48213307-1"]}))
+    _held(c.post(f"{JC}/scan-sfg-boxes", json={"box_ids": ["48213307-1"]}), PACK)
     assert reached == []
 
 
@@ -144,7 +149,7 @@ def test_packing_start_refused_while_waiting(client):
     # START opens the card's first batch itself (start_job_card ->
     # open_batch), so the Packing card's wait has to hold START too.
     c, reached = client(GateConn(output_kind="FG"))
-    _held(c.put(f"{JC}/start"))
+    _held(c.put(f"{JC}/start"), PACK)
     assert reached == []
 
 
@@ -187,7 +192,7 @@ async def test_consolidate_refuses_projection_lines():
 def test_merged_run_refuses_waiting_lines():
     from app.modules.production.services import job_card_v2
     src = inspect.getsource(job_card_v2.create_merged_process_run)
-    assert "plan_line_so_link" in src and '"projection_not_linked"' in src
+    assert "line_wait_sql" in src and "waiting_for_so" in src and '"projection_not_linked"' in src
 
 
 def test_get_job_card_carries_projection_wait():

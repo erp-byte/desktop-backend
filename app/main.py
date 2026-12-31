@@ -49,6 +49,7 @@ from app.modules.floor_requisition.router import router as floor_requisition_rou
 from app.modules.outward.router import router as outward_router
 from app.modules.projections.router import router as projections_router
 from app.modules.so.services.item_matcher import load_master_items
+from app.modules.production.services import projection_orders
 from app.modules.production.services.master_ingest import run_master_ingest
 
 from app.webhooks.event_bus import event_bus, Event
@@ -129,6 +130,13 @@ async def lifespan(fastapi_app: FastAPI):
     # server starts anyway (see the module docstring).
     fastapi_app.state.startup_migrations = (await run_startup_migrations(
         pool, enabled=settings.RUN_STARTUP_MIGRATIONS)).as_dict()
+    # Without migration 167 production runs on its pre-167 SQL and only
+    # projection orders are off (projection_orders.probe_schema).
+    try:
+        async with pool.acquire() as conn:
+            await projection_orders.probe_schema(conn)
+    except Exception:
+        logger.exception("Could not check for migration 167")
     master_items = await load_master_items(pool)
     fastapi_app.state.master_items = master_items
     # Uploads refresh this list via item_matcher.current_master_items (TTL).

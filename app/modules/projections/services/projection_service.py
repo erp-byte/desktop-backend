@@ -292,6 +292,10 @@ async def _locked_with_orders(conn, projection_id: int) -> tuple[Any, list[int],
     current = await conn.fetchrow(_LOCK_SQL, projection_id)
     if current is None:
         raise _not_found(projection_id)
+    from app.modules.production.services import projection_orders
+    if not projection_orders.schema_ready():
+        # Before migration 167 no process order can be made against it.
+        return current, [], Decimal(0)
     orders = await conn.fetchrow(_LIVE_ORDERS_SQL, projection_id)
     plan_ids = [int(x) for x in (orders["plan_ids"] or [])]
     return current, plan_ids, Decimal(str(orders["ordered_kg"] or 0))

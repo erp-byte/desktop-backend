@@ -192,15 +192,18 @@ async def create_plan(conn, payload: dict) -> dict:
                 }
             bom_id = bom['bom_id']
         async def _insert_line(_bom_id=bom_id, _ln=ln):
+            # projection_id is named only on a projection line (checked by
+            # check_new_line above), so an SO line saves without migration 167.
+            pid = int(_ln['projection_id']) if _ln.get('projection_id') not in (None, '') else None
+            pcol, pval = (", projection_id", ", $13") if pid is not None else ("", "")
             return await conn.fetchval(
-                """
+                f"""
                 INSERT INTO production_plan_line_v2 (
                     plan_line_id,
                     plan_id, fg_sku_name, customer_name, bom_id,
                     planned_qty_kg, planned_qty_units, area, deadline_date,
-                    shift, estimated_hours, linked_so_fulfillment_ids, status,
-                    projection_id
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'planned', $13)
+                    shift, estimated_hours, linked_so_fulfillment_ids, status{pcol}
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'planned'{pval})
                 RETURNING plan_line_id
                 """,
                 new_short_time_id(),
@@ -209,7 +212,7 @@ async def create_plan(conn, payload: dict) -> dict:
                 _ln.get('area'), _parse_date(_ln.get('deadline_date')),
                 _ln.get('shift'), _ln.get('estimated_hours'),
                 _ln.get('linked_so_fulfillment_ids') or [],
-                int(_ln['projection_id']) if _ln.get('projection_id') not in (None, '') else None,
+                *([pid] if pid is not None else []),
             )
         plan_line_id = await insert_with_pk_retry(conn, _insert_line)
         line_ids.append(plan_line_id)
@@ -848,7 +851,7 @@ async def validate_process_merge(conn, plan_ids: list[int], by: str = "rm") -> d
         return {"groups": [], "ineligible": []}
 
     rows = await conn.fetch(
-        """
+        f"""
         SELECT l.plan_line_id, l.plan_id, l.fg_sku_name, l.bom_id,
                l.planned_qty_kg, l.planned_qty_units,
                p.status                 AS plan_status,
@@ -886,7 +889,9 @@ async def validate_process_merge(conn, plan_ids: list[int], by: str = "rm") -> d
                    AND j.status NOT IN ('locked','unlocked')) AS jc_started,
                -- Any card, cancelled ones too: the merge deletes them all.
                EXISTS (SELECT 1 FROM job_card_v2 j
-                        WHERE j.plan_line_id = l.plan_line_id) AS has_cards
+                        WHERE j.plan_line_id = l.plan_line_id) AS has_cards,
+               -- Made against a projection with no SO yet: a merged run refuses it.
+               {projection_orders.line_wait_sql("l")}
         FROM production_plan_line_v2 l
         JOIN production_plan_v2 p ON p.plan_id = l.plan_id
         WHERE l.plan_id = ANY($1::int[])
@@ -928,6 +933,11 @@ async def validate_process_merge(conn, plan_ids: list[int], by: str = "rm") -> d
         }
         if r["plan_status"] == 'cancelled':
             ineligible.append({**base, "reason": "Plan is cancelled"})
+            continue
+        if r.get("waiting_for_so"):
+            # create_merged_process_run refuses it (projection_not_linked).
+            ineligible.append({**base, "reason": ("Made against a projection with no SO yet. "
+                                                  "Link it to an SO on SO Creation first.")})
             continue
         if r["jc_started"]:
             ineligible.append({**base, "reason": "Job cards already started"})

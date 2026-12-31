@@ -110,13 +110,40 @@ SELECT sf.so_fulfillment_id AS fid,
    FOR UPDATE OF sf
 """
 
+# The same before migration 167 (no projection lines, no plan_line_so_link):
+# what the other live single-row lines hold.
+_ROWS_PRE167_SQL = """
+SELECT sf.so_fulfillment_id AS fid,
+       sf.planned_qty_kg, sf.planned_qty_units,
+       sf.pending_qty_kg, sf.pending_qty_units,
+       COALESCE((SELECT SUM(l.planned_qty_kg)
+                   FROM production_plan_line_v2 l
+                   JOIN production_plan_v2 p ON p.plan_id = l.plan_id
+                  WHERE p.status <> 'cancelled'
+                    AND l.plan_line_id IS DISTINCT FROM $2::bigint
+                    AND cardinality(l.linked_so_fulfillment_ids) = 1
+                    AND l.linked_so_fulfillment_ids[1] = sf.so_fulfillment_id), 0) AS others_kg,
+       COALESCE((SELECT SUM(l.planned_qty_units)
+                   FROM production_plan_line_v2 l
+                   JOIN production_plan_v2 p ON p.plan_id = l.plan_id
+                  WHERE p.status <> 'cancelled'
+                    AND l.plan_line_id IS DISTINCT FROM $2::bigint
+                    AND cardinality(l.linked_so_fulfillment_ids) = 1
+                    AND l.linked_so_fulfillment_ids[1] = sf.so_fulfillment_id), 0) AS others_units
+  FROM so_fulfillment_v2 sf
+ WHERE sf.so_fulfillment_id = ANY($1::bigint[])
+   FOR UPDATE OF sf
+"""
+
 
 def _ids(fids) -> list[int]:
     return list(dict.fromkeys(int(f) for f in (fids or []) if f is not None))
 
 
 async def _rows(conn, fids: list[int], plan_line_id) -> list:
-    by_id = {r["fid"]: r for r in await conn.fetch(_ROWS_SQL, fids, plan_line_id)}
+    from app.modules.production.services import projection_orders
+    sql = _ROWS_SQL if projection_orders.schema_ready() else _ROWS_PRE167_SQL
+    by_id = {r["fid"]: r for r in await conn.fetch(sql, fids, plan_line_id)}
     return [by_id[f] for f in fids if f in by_id]
 
 

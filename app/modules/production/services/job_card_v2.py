@@ -1555,8 +1555,9 @@ async def create_merged_process_run(
                 "message": "per_member must cover exactly the selected plan_line_ids."}
 
     # ---- re-validate eligibility against the DB (never trust the client) --
+    from app.modules.production.services import projection_orders
     rows = await conn.fetch(
-        """
+        f"""
         SELECT l.plan_line_id, l.plan_id, l.bom_id, l.fg_sku_name, l.customer_name,
                l.planned_qty_kg, l.planned_qty_units,
                lower(trim(p.warehouse)) AS factory,
@@ -1579,9 +1580,7 @@ async def create_merged_process_run(
                EXISTS (SELECT 1 FROM job_card_v2 j
                         WHERE j.plan_line_id = l.plan_line_id) AS has_cards,
                -- Made against a projection: it joins only once an SO is linked.
-               l.projection_id,
-               EXISTS (SELECT 1 FROM plan_line_so_link k
-                        WHERE k.plan_line_id = l.plan_line_id) AS so_linked
+               {projection_orders.line_wait_sql("l")}
         FROM production_plan_line_v2 l
         JOIN production_plan_v2 p ON p.plan_id = l.plan_id
         WHERE l.plan_line_id = ANY($1::int[])
@@ -1597,7 +1596,7 @@ async def create_merged_process_run(
                 "message": f"Plan {', '.join(map(str, cancelled))} is cancelled; its articles can't be merged."}
     # A process order made against a projection keeps its own cards until an SO
     # is linked to it (design 4.5a).
-    waiting = [r for r in rows if r.get("projection_id") is not None and not r.get("so_linked")]
+    waiting = [r for r in rows if r.get("waiting_for_so")]
     if waiting:
         names = ", ".join((r["fg_sku_name"] or "").strip() or f"Line {r['plan_line_id']}"
                           for r in waiting)
@@ -2372,8 +2371,10 @@ async def sync_so_from_qty_delta(conn, plan_line_id: int, *,
     if abs(dk) < 1e-9 and abs(du) < 1e-9:
         return {"synced": False, "reason": "no_delta"}
 
+    from app.modules.production.services import projection_orders
     line = await conn.fetchrow(
-        "SELECT linked_so_fulfillment_ids, projection_id, planned_qty_kg, planned_qty_units "
+        f"SELECT linked_so_fulfillment_ids, {projection_orders.projection_id_sql()}, "
+        "planned_qty_kg, planned_qty_units "
         "FROM production_plan_line_v2 WHERE plan_line_id=$1",
         plan_line_id,
     )
@@ -3322,11 +3323,12 @@ async def consolidate_plan_lines_for_merge(conn, primary_line_id: int,
         return None
 
     ids = [primary_line_id, *merge_line_ids]
+    from app.modules.production.services import projection_orders
     rows = await conn.fetch(
-        """
+        f"""
         SELECT plan_line_id, plan_id, fg_sku_name, bom_id, customer_name,
                planned_qty_kg, planned_qty_units, linked_so_fulfillment_ids,
-               projection_id
+               {projection_orders.projection_id_sql()}
         FROM production_plan_line_v2
         WHERE plan_line_id = ANY($1)
         """,

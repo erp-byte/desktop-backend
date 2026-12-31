@@ -26,14 +26,82 @@ Every write must run inside the caller's transaction.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from app.modules.production.services import so_reservation
+
+logger = logging.getLogger(__name__)
 
 _STEP = 0.0005  # below one NUMERIC(12,3) step
 
 WAIT_MESSAGE = ("This order was made against a projection. Link it to an SO on SO Creation "
                 "before printing stickers.")
+# The Packing card's refusals (START, Open Batch, scanning boxes in).
+PACKING_WAIT_MESSAGE = ("This order was made against a projection. Link it to an SO on SO Creation "
+                        "before packing starts.")
+
+
+# ── Is migration 167 there? ───────────────────────────────────────────────
+
+# Migration 167 adds production_plan_line_v2.projection_id and plan_line_so_link.
+# It runs at startup, and a failure there (a missed lock, an earlier migration
+# failing) doesn't stop the server. A read of the missing column can't be
+# caught mid-request (Postgres aborts the whole transaction), so the server
+# checks once at startup (probe_schema, from main.py) and, without 167, the
+# shared production paths (plan create, job cards, qty edits, reservations)
+# use their pre-167 SQL and only projection orders are off. True until checked,
+# so code that never starts the app behaves as with 167 applied.
+_schema_ready = True
+
+_SCHEMA_SQL = """
+SELECT to_regclass('public.plan_line_so_link') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM pg_attribute
+                WHERE attrelid = to_regclass('public.production_plan_line_v2')
+                  AND attname = 'projection_id'
+                  AND NOT attisdropped)
+"""
+
+MISSING_167_MESSAGE = ("Process orders against a projection are off: the server is missing "
+                       "migration 167. Restart the backend and check its log.")
+
+
+def schema_ready() -> bool:
+    """Whether migration 167 was found at startup."""
+    return _schema_ready
+
+
+async def probe_schema(conn) -> bool:
+    """Look for migration 167 in the catalog and remember the answer. A failed
+    look keeps the answer it had."""
+    global _schema_ready
+    try:
+        ready = bool(await conn.fetchval(_SCHEMA_SQL))
+    except Exception:
+        logger.exception("Could not check for migration 167; keeping schema_ready=%s", _schema_ready)
+        return _schema_ready
+    _schema_ready = ready
+    if not ready:
+        logger.error("Migration 167 (projection process orders) is not applied: production runs "
+                     "without it and process orders against a projection are refused.")
+    return ready
+
+
+def projection_id_sql(alias: str | None = None) -> str:
+    """The plan line's projection_id for a SELECT list (NULL before 167)."""
+    if not _schema_ready:
+        return "NULL::bigint AS projection_id"
+    return f"{alias}.projection_id" if alias else "projection_id"
+
+
+def line_wait_sql(alias: str = "l") -> str:
+    """SELECT-list columns projection_id and waiting_for_so (made against a
+    projection, no SO linked yet) for plan line `alias`."""
+    if not _schema_ready:
+        return "NULL::bigint AS projection_id, FALSE AS waiting_for_so"
+    return (f"{alias}.projection_id, ({alias}.projection_id IS NOT NULL AND NOT EXISTS "
+            f"(SELECT 1 FROM plan_line_so_link k WHERE k.plan_line_id = {alias}.plan_line_id))"
+            f" AS waiting_for_so")
 
 
 class ProjectionOverOrder(so_reservation.OverAllocation):
@@ -152,7 +220,7 @@ async def _locked_projection(conn, projection_id, other_than_line=None) -> dict 
 
 async def projection_of_line(conn, plan_line_id) -> int | None:
     """The projection a plan line was made against, or None (an SO line)."""
-    if plan_line_id is None:
+    if plan_line_id is None or not _schema_ready:
         return None
     return await conn.fetchval(
         "SELECT projection_id FROM production_plan_line_v2 WHERE plan_line_id = $1",
@@ -172,6 +240,8 @@ async def check_new_line(conn, line: dict) -> dict | None:
     raw = line.get("projection_id")
     if raw in (None, ""):
         return None
+    if not _schema_ready:
+        return _projection_error(raw, MISSING_167_MESSAGE)
     try:
         pid = int(raw)
     except (TypeError, ValueError):
@@ -198,7 +268,7 @@ async def check_new_line(conn, line: dict) -> dict | None:
 async def waiting_for_line(conn, plan_line_id) -> int | None:
     """The projection id while the line is waiting for an SO (made against a
     projection, nothing linked yet), else None."""
-    if plan_line_id is None:
+    if plan_line_id is None or not _schema_ready:
         return None
     return await conn.fetchval(
         """
@@ -215,7 +285,10 @@ async def waiting_for_line(conn, plan_line_id) -> int | None:
 async def waiting_refusal_for_card(conn, job_card_id, *, packing_only: bool = False) -> dict | None:
     """The 409 detail for a sticker / Packing action on a card whose order is
     still waiting for an SO, else None. packing_only: refuse only on the
-    Packing card (output FG) — opening a batch or scanning boxes in."""
+    Packing card (output FG) — starting it, opening a batch or scanning boxes
+    in — with PACKING_WAIT_MESSAGE."""
+    if not _schema_ready:
+        return None
     row = await conn.fetchrow(
         """
         SELECT l.projection_id, upper(COALESCE(j.output_kind, '')) AS output_kind
@@ -231,7 +304,8 @@ async def waiting_refusal_for_card(conn, job_card_id, *, packing_only: bool = Fa
         return None
     if packing_only and row["output_kind"] != "FG":
         return None
-    return {"error": "projection_not_linked", "message": WAIT_MESSAGE,
+    return {"error": "projection_not_linked",
+            "message": PACKING_WAIT_MESSAGE if packing_only else WAIT_MESSAGE,
             "projection_id": row["projection_id"]}
 
 

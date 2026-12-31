@@ -24,6 +24,9 @@ CONFLICT = frozenset({
     "multiple_chains", "merged_run", "nothing_to_distribute", "no_open_packaging",
     "packaging_has_previous_stage",
     "not_a_group", "already_started", "no_common_rm", "bom_changes_on_merged_lines",
+    # A process order made against a projection, no SO linked yet
+    # (projection_orders): a merged run leaves it out.
+    "projection_not_linked",
     # Edit Job Card (job_card_v2.apply_live_job_card_edits / replace_job_cards_for_line).
     "terminal_mismatch", "unknown_job_card", "cannot_add_before_released",
     "cannot_remove_started_first", "card_finished", "chain_finished", "rebuild_blocked",
