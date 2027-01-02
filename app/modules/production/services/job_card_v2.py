@@ -3934,6 +3934,9 @@ async def list_job_cards(
 # inserted.
 
 SEARCH_HARD_CAP = 1000
+# The job card list's Excel export asks for more than the on-screen search
+# shows (GET /job-cards-v2/search?limit=); still bounded.
+SEARCH_EXPORT_CAP = 20000
 
 
 async def search_job_cards(
@@ -3945,6 +3948,7 @@ async def search_job_cards(
     floor: str | None = None,
     user_scope_warehouses: list[str] | None = None,
     user_scope_floors:     list[str] | None = None,
+    cap: int = SEARCH_HARD_CAP,
 ) -> dict:
     conditions: list[str] = ["deleted_at IS NULL"]
     params: list = []
@@ -4010,6 +4014,9 @@ async def search_job_cards(
         params.append(needle); idx += 1
 
     where = " AND ".join(conditions)
+    cap = int(cap)
+    params.append(cap + 1)
+    limit_idx = idx
     rows = await conn.fetch(
         f"""
         SELECT jc.job_card_id, jc.job_card_number, jc.plan_id, jc.plan_line_id, jc.plan_step_id,
@@ -4041,19 +4048,19 @@ async def search_job_cards(
         FROM job_card_v2 jc
         WHERE {where}
         ORDER BY jc.created_at DESC
-        LIMIT {SEARCH_HARD_CAP + 1}
+        LIMIT ${limit_idx}
         """,
         *params,
     )
     # Fetch one extra so we can detect cap hits without a separate COUNT.
-    capped = len(rows) > SEARCH_HARD_CAP
+    capped = len(rows) > cap
     if capped:
-        rows = rows[:SEARCH_HARD_CAP]
+        rows = rows[:cap]
     return {
         "results": [_serialize(r) for r in rows],
         "total": len(rows),
         "capped": capped,
-        "hard_cap": SEARCH_HARD_CAP,
+        "hard_cap": cap,
     }
 
 

@@ -6050,6 +6050,10 @@ async def search_job_cards_v2(
     entity:  str | None = Query(None),
     factory: str | None = Query(None),
     floor:   str | None = Query(None),
+    limit:   int | None = Query(
+        None, ge=1, le=20000,
+        description="Rows to read before `capped` (default 1000). The list's Excel export asks for up to 20000.",
+    ),
     user=Depends(require_permission("production", "job_cards", action="view")),
 ):
     """Free-text search across the v2 job-card surface.
@@ -6064,7 +6068,7 @@ async def search_job_cards_v2(
     FastAPI 422 "Unprocessable Entity" — but only if they use the structured
     form; ``Query(None)`` would silently accept and ignore extras. Either way
     the response is identical: the unpaginated result set."""
-    from app.modules.production.services.job_card_v2 import search_job_cards
+    from app.modules.production.services.job_card_v2 import SEARCH_HARD_CAP, search_job_cards
     pool = request.app.state.db_pool
 
     user_warehouses = getattr(user, "allowed_warehouses", []) or []
@@ -6087,6 +6091,7 @@ async def search_job_cards_v2(
             q=q, status=status, entity=entity, factory=factory, floor=floor,
             user_scope_warehouses=None if is_admin or factory else user_warehouses or None,
             user_scope_floors=None     if is_admin or floor   else user_floors     or None,
+            cap=limit or SEARCH_HARD_CAP,
         )
     # B13 cost-metric gate on search hits (same surface as list_job_cards_v2).
     return strip_cost_fields(
@@ -6094,6 +6099,70 @@ async def search_job_cards_v2(
         getattr(user, "role_name", None),
         is_admin=getattr(user, "is_admin", False),
     )
+
+
+# Job card list › Export Excel: the accounting inputs of many cards per call
+# instead of two calls per card. Declared before /job-cards-v2/{job_card_id},
+# which would otherwise take "accounting-data" as an id and answer 422.
+ACCOUNTING_DATA_MAX_IDS = 50
+
+
+@router.get("/job-cards-v2/accounting-data")
+async def job_cards_accounting_data_v2(
+    request: Request,
+    ids: str = Query(..., description=f"Comma-separated job_card_id list, at most {ACCOUNTING_DATA_MAX_IDS}."),
+    user=Depends(require_permission("production", "job_cards", action="view")),
+):
+    """Detail + batches of several job cards, for the job card list's Excel
+    export. Each card's `detail` is what GET /job-cards-v2/{id} returns
+    (same service, same factory / floor lock, same cost stripping) and its
+    `batches` what GET /job-cards-v2/{id}/batches returns, in the order
+    asked. Ids that don't resolve come back under `missing`; cards outside
+    the caller's factory / floor scope under `forbidden`, without their data.
+    Read-only."""
+    from app.modules.production.services import job_card_batch_v2 as batch_svc
+    from app.modules.production.services.job_card_v2 import get_job_card
+
+    job_ids: list[int] = []
+    for part in ids.split(","):
+        part = part.strip()
+        if not part.isdigit() or int(part) <= 0:
+            raise HTTPException(status_code=400,
+                                detail="ids must be a comma-separated list of job card ids.")
+        jc_id = int(part)
+        if jc_id not in job_ids:
+            job_ids.append(jc_id)
+    if len(job_ids) > ACCOUNTING_DATA_MAX_IDS:
+        raise HTTPException(status_code=400,
+                            detail=f"At most {ACCOUNTING_DATA_MAX_IDS} job cards per call.")
+
+    is_admin = getattr(user, "is_admin", False)
+    role_name = getattr(user, "role_name", None)
+    warehouses = getattr(user, "allowed_warehouses", []) or []
+    floors = getattr(user, "allowed_floors", []) or []
+    cards: list[dict] = []
+    missing: list[int] = []
+    forbidden: list[int] = []
+    pool = request.app.state.db_pool
+    async with pool.acquire() as conn:
+        for jc_id in job_ids:
+            detail = await get_job_card(conn, jc_id)
+            if detail is None:
+                missing.append(jc_id)
+                continue
+            if not is_admin and (
+                (warehouses and not user_has_warehouse(warehouses, detail.get("factory")))
+                or (floors and detail.get("floor") and not user_has_floor(floors, detail["floor"]))
+            ):
+                forbidden.append(jc_id)
+                continue
+            batches = await batch_svc.list_batches(conn, jc_id)
+            cards.append({
+                "job_card_id": jc_id,
+                "detail": strip_cost_fields(detail, role_name, is_admin=is_admin),
+                "batches": strip_cost_fields(batches, role_name, is_admin=is_admin),
+            })
+    return {"cards": cards, "missing": missing, "forbidden": forbidden}
 
 
 @router.get("/job-cards-v2/sfg-inventory")
